@@ -224,13 +224,13 @@ const importObject = {
             for (const el of grid.querySelectorAll(".scroll[data-key]")) {
                 const offset = { top: Number(el.dataset.scrollY || 0), left: Number(el.dataset.scrollX || 0) };
                 const previous = scrolls.get(el.dataset.key);
-                if (previous && previous.id === el.dataset.scrollId && previous.offsetTop === offset.top && previous.offsetLeft === offset.left) {
-                    el.scrollTop = previous.top;
-                    el.scrollLeft = previous.left;
+                if (previous && previous.id === el.dataset.scrollId) {
+                    // per axis: keep the browser position unless the wasm moved it
+                    if (!cellWidth || !cellHeight) measureCell();
+                    el.scrollTop = previous.offsetTop === offset.top ? previous.top : offset.top * cellHeight;
+                    el.scrollLeft = previous.offsetLeft === offset.left ? previous.left : offset.left * cellWidth;
                 } else {
-                    // the wasm's offset changed (or this div is new — a fresh
-                    // page load or a bumped content version): apply it,
-                    // converted from cells to pixels.
+                    // a new div (page load or bumped version) takes the wasm offset
                     if (!cellWidth || !cellHeight) measureCell();
                     el.scrollTop = offset.top * cellHeight;
                     el.scrollLeft = offset.left * cellWidth;
