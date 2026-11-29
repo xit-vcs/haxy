@@ -2177,7 +2177,7 @@ pub const CopyableText = struct {
         };
 
         var text_input = try wgt.TextInput.init(allocator, .{
-            .border = .single,
+            .border = .single_dashed,
             .round_corners = true,
             .top_label = .{ .text = choices[initial].label },
             .bottom_label = .{ .text = choices[initial].bottom_label },
@@ -2274,7 +2274,6 @@ pub const CopyableText = struct {
                     .hidden;
             }
         }
-        self.textInput().options.border = .single;
         self.textInput().cursor = 0;
         self.textInput().scroll_offset = 0;
         try self.box.build(allocator, constraint, root_focus);

@@ -248,7 +248,7 @@ const Builder = struct {
                 for (lines) |line| width = @max(width, try xitui.width.displayWidth(line));
                 var code = try CopyableText.init(allocator, b.session, &.{.{ .text = text }}, 0);
                 code.textInput().options.visible_width = width;
-                code.textInput().options.dashed = false;
+                code.textInput().options.border = .single;
                 try put(allocator, box, .{ .copyable_text = code });
             },
             .quote => |blocks| {
