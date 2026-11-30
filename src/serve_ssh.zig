@@ -126,7 +126,8 @@ pub fn runListener(
 
             // timed peeks need room for a complete encrypted packet
             var recv_buf: [ssh.packet_buffer_size]u8 = undefined;
-            var send_buf: [ssh.packet_buffer_size]u8 = undefined;
+            // packets are assembled whole, so larger ones skip this buffer
+            var send_buf: [4096]u8 = undefined;
             var stream_reader = stream.reader(ctx.io, &recv_buf);
             var stream_writer = stream.writer(ctx.io, &send_buf);
             ssh.handleConnection(

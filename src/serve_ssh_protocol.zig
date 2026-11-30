@@ -50,7 +50,6 @@ const max_packet_len: u32 = 35000; // RFC 4253 §6.1 — minimum implementations
 pub const packet_buffer_size = 4 + max_packet_len + Poly1305.mac_length;
 const max_name_list_len: u32 = 4096;
 const max_auth_attempts: u32 = 20;
-const max_banner_lines: u32 = 32;
 // terminal grids can have several live copies during layout and rendering
 const max_pty_width: u32 = 512;
 const max_pty_height: u32 = 128;
@@ -100,6 +99,8 @@ pub const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 // throughput on big pushes without waiting on frequent WINDOW_ADJUSTs.
 pub const initial_recv_window: u32 = 4 << 20;
 const max_packet_size: u32 = 32768;
+// smallest max packet size we accept from a peer's CHANNEL_OPEN
+const min_peer_max_packet: u32 = 1024;
 // ceiling on unread CHANNEL_DATA held for the consumer. window credit is only
 // ever restored up to what's left of this, so the peer can't send more than
 // the buffer will take.
@@ -230,6 +231,8 @@ pub const HostKey = struct {
 
     fn parseOpenssh(text: []const u8) !HostKey {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        // the markers share dashes, so both can match overlapping bytes
+        if (trimmed.len < openssh_begin.len + openssh_end.len) return error.InvalidHostKey;
         if (!std.mem.startsWith(u8, trimmed, openssh_begin) or !std.mem.endsWith(u8, trimmed, openssh_end)) return error.InvalidHostKey;
         const encoded = trimmed[openssh_begin.len .. trimmed.len - openssh_end.len];
 
@@ -848,18 +851,15 @@ fn exchangeVersions(
     try writer.writeAll(server_version ++ "\r\n");
     try writer.flush();
 
-    // the spec allows the client to send comment lines before its banner;
-    // skip anything that isn't an "SSH-2.0-…" / "SSH-1.99-…" line, up to a cap
-    // so a garbage-spewing peer can't hold the connection open forever.
-    var lines: u32 = 0;
-    while (lines < max_banner_lines) : (lines += 1) {
-        const line = (try reader.takeDelimiter('\n')) orelse return error.UnexpectedEof;
-        const trimmed = if (line.len > 0 and line[line.len - 1] == '\r') line[0 .. line.len - 1] else line;
-        if (std.mem.startsWith(u8, trimmed, "SSH-2.0-") or std.mem.startsWith(u8, trimmed, "SSH-1.99-")) {
-            return try allocator.dupe(u8, trimmed);
-        }
+    // only a server may send lines before its identification string, which
+    // is at most 255 bytes including the CR LF
+    const line = (try reader.takeDelimiter('\n')) orelse return error.UnexpectedEof;
+    if (line.len > 254) return error.InvalidVersion;
+    const trimmed = if (line.len > 0 and line[line.len - 1] == '\r') line[0 .. line.len - 1] else line;
+    if (!std.mem.startsWith(u8, trimmed, "SSH-2.0-") and !std.mem.startsWith(u8, trimmed, "SSH-1.99-")) {
+        return error.UnsupportedVersion;
     }
-    return error.TooManyBannerLines;
+    return try allocator.dupe(u8, trimmed);
 }
 
 // ---------------------------------------------------------------------------
@@ -2200,9 +2200,9 @@ fn handleChannelOpen(conn: *Conn, packet: []const u8, has_channel: bool) !?Chann
         return null;
     }
 
-    // a zero max_packet would leave writeBytes looping without progress
-    if (max_packet == 0) {
-        try sendChannelOpenFailure(conn, remote_id, SSH_OPEN_RESOURCE_SHORTAGE, "max packet size must be non-zero");
+    // tiny packets would make every output byte cost a packet's crypto and a syscall
+    if (max_packet < min_peer_max_packet) {
+        try sendChannelOpenFailure(conn, remote_id, SSH_OPEN_RESOURCE_SHORTAGE, "max packet size too small");
         return null;
     }
 
