@@ -3,8 +3,8 @@
     .version = "0.0.0",
     .dependencies = .{
         .xit = .{
-            .url = "git+https://github.com/xit-vcs/xit#dfeb10dd81feb3ee3d4b6014ffb2ad21c8d5aa76",
-            .hash = "xit-0.0.0-Ub3nDCQYHgA1WeIe1v7DDGQw8mhX5wkwgIoY7qX54tPd",
+            .url = "git+https://github.com/xit-vcs/xit#1a3b8a0a3cf5a76d87dd678eee1b8468dd3be90d",
+            .hash = "xit-0.0.0-Ub3nDGdlHACVyOtm_TqC9R04xR5umz2L8ZGDtAvm7MF6",
         },
     },
     .paths = .{

@@ -4,6 +4,7 @@ const srv = @import("./serve.zig");
 pub const CommandKind = enum {
     serve,
     delete_user,
+    gc,
 };
 
 const Help = struct {
@@ -34,6 +35,16 @@ fn commandHelp(command_kind: CommandKind) Help {
             ,
             .example =
             \\haxy delete-user alice --data-dir /srv/git
+            \\safe to run while the server is up.
+            ,
+        },
+        .gc => .{
+            .name = "gc",
+            .descrip =
+            \\garbage collect a repo, clearing its undo history.
+            ,
+            .example =
+            \\haxy gc /srv/git/users/<user id>/repos/<repo id> --temp-dir /var/tmp
             \\safe to run while the server is up.
             ,
         },
@@ -196,6 +207,7 @@ pub const CommandArgs = struct {
 pub const Command = union(CommandKind) {
     serve: srv.Options,
     delete_user: srv.DeleteUserOptions,
+    gc: srv.GcOptions,
 
     pub fn initMaybe(cmd_args: *CommandArgs) !?Command {
         const command_kind = cmd_args.command_kind orelse return null;
@@ -208,6 +220,12 @@ pub const Command = union(CommandKind) {
                 var options: srv.DeleteUserOptions = .{ .name = cmd_args.positional_args[0] };
                 if (cmd_args.get("--data-dir")) |value_maybe| options.data_path = value_maybe orelse return error.DataDirNeedsValue;
                 return .{ .delete_user = options };
+            },
+            .gc => {
+                if (cmd_args.positional_args.len != 1) return null;
+                var options: srv.GcOptions = .{ .path = cmd_args.positional_args[0] };
+                if (cmd_args.get("--temp-dir")) |value_maybe| options.temp_path = value_maybe orelse return error.TempDirNeedsValue;
+                return .{ .gc = options };
             },
         }
     }

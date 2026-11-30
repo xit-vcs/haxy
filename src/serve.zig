@@ -9,6 +9,8 @@ const serve_ssh = @import("./serve_ssh.zig");
 const serve_http = @import("./serve_http.zig");
 const evt = @import("./event.zig");
 const popularity = @import("./popularity.zig");
+const progress = @import("./progress.zig");
+const push = @import("./push.zig");
 
 pub const Options = struct {
     web_listen: []const u8 = "127.0.0.1:8080",
@@ -68,6 +70,38 @@ pub fn deleteUser(
 
     try evt.deleteUser(io, allocator, users_path, &admin_repo, &user_id, .{ .name = user.event.name, .email = user.event.email });
     try out.print("deleted user {s}\n", .{user.event.name});
+}
+
+pub const GcOptions = struct {
+    path: []const u8,
+    temp_path: ?[]const u8 = null,
+};
+
+// gc a repo the way a push to the clear-undo ref does
+pub fn gc(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    cwd_path: []const u8,
+    options: GcOptions,
+    err: *std.Io.Writer,
+) !void {
+    const path = try std.Io.Dir.path.resolveAlloc(allocator, &.{ cwd_path, options.path });
+    defer allocator.free(path);
+    const temp_path: ?[]const u8 = if (options.temp_path) |temp| try std.Io.Dir.path.resolveAlloc(allocator, &.{ cwd_path, temp }) else null;
+    defer if (temp_path) |temp| allocator.free(temp);
+
+    var any_repo = rp.AnyRepo(.xit, .{ .ProgressCtx = *progress.Sideband }).open(io, allocator, .{ .path = path, .temp_path = temp_path, .require_repo_root = true }) catch |open_err| switch (open_err) {
+        error.RepoNotFound, error.FileNotFound => {
+            try err.print("no repo at {s}\n", .{path});
+            return error.HandledError;
+        },
+        else => |e| return e,
+    };
+    defer any_repo.deinit(io, allocator);
+    var sideband = progress.Sideband{ .writer = err, .terminal = true };
+    switch (any_repo) {
+        inline else => |*repo| try push.clearUndoHistory(repo.self_repo_opts, io, allocator, repo, &sideband),
+    }
 }
 
 const ListenAddress = struct {

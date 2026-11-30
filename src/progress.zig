@@ -16,6 +16,8 @@ pub const Sideband = struct {
     // client wanted sideband at all. a clone has none and writes band 2 itself.
     response: ?*xit.net_server_receive_pack.Response = null,
     writer: *std.Io.Writer,
+    // write lines to the writer unframed, for a terminal
+    terminal: bool = false,
     // the client to probe, absent when nothing is listening
     sess: ?*ssh.SessionCtx = null,
     // set once it has hung up, so the phase in flight can stop too
@@ -134,6 +136,9 @@ pub const Sideband = struct {
             try std.fmt.bufPrint(&buffer, "{s}: {d}{s}", .{ self.label, self.count, suffix });
         if (self.response) |response| {
             try response.progress(self.writer, text);
+        } else if (self.terminal) {
+            try self.writer.writeAll(text);
+            try self.writer.flush();
         } else {
             try xit.net_server_pkt.sendSideband(self.writer, 2, text);
             try self.writer.flush();

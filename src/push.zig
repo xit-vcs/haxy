@@ -383,7 +383,7 @@ fn lockForPush(io: std.Io, file: std.Io.File, sess: ?*ssh.SessionCtx) !void {
 // discard every earlier transaction by compacting the database. the patch
 // revisions events point at are unreachable from the refs, so they are named
 // as extra roots to survive the collection.
-fn clearUndoHistory(comptime repo_opts: rp.RepoOpts(.xit), io: std.Io, allocator: std.mem.Allocator, repo: *rp.Repo(.xit, repo_opts), sideband: *progress.Sideband) !void {
+pub fn clearUndoHistory(comptime repo_opts: rp.RepoOpts(.xit), io: std.Io, allocator: std.mem.Allocator, repo: *rp.Repo(.xit, repo_opts), sideband: *progress.Sideband) !void {
     // a repo that has consumed no events has no revisions to protect
     const roots = if (evt.currentMoment(repo_opts, repo)) |moment|
         try evt.PatchRev.gcRoots(rp.Repo(.xit, repo_opts).DB, repo_opts.hash, allocator, moment)
