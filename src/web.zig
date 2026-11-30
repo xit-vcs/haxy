@@ -131,8 +131,8 @@ pub fn handleConnection(
     host: Host,
     err: *std.Io.Writer,
 ) !void {
-    var send_buffer: [4096]u8 = @splat(0);
-    var recv_buffer: [4096]u8 = @splat(0);
+    var send_buffer: [64 * 1024]u8 = undefined;
+    var recv_buffer: [64 * 1024]u8 = undefined;
     var conn_br = stream.reader(io, &recv_buffer);
     var conn_bw = stream.writer(io, &send_buffer);
     var http_server = std.http.Server.init(&conn_br.interface, &conn_bw.interface);
@@ -1544,31 +1544,79 @@ fn sendAttachment(
     var object_reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, allocator, blob_oid) catch return respondAttachmentNotFound(request);
     defer object_reader.deinit();
     if (object_reader.header().kind != .blob) return respondAttachmentNotFound(request);
-    try respondBlob(request, allocator, &object_reader, record.name);
+    try respondBlob(request, allocator, &object_reader, record.name, record.blob_oid);
+}
+
+// the offset a resumed download asks for. other ranges get the whole blob.
+fn resumeOffset(request: *std.http.Server.Request, etag: []const u8, total: u64) ?u64 {
+    const range = getHeader(request, "range") orelse return null;
+    if (getHeader(request, "if-range")) |if_range| if (!std.mem.eql(u8, if_range, etag)) return null;
+    if (!std.mem.startsWith(u8, range, "bytes=") or !std.mem.endsWith(u8, range, "-")) return null;
+    const start = std.fmt.parseInt(u64, range["bytes=".len .. range.len - 1], 10) catch return null;
+    return if (start < total) start else null;
 }
 
 // stream a blob named `name`: an image shows inline, anything else downloads
-fn respondBlob(request: *std.http.Server.Request, allocator: std.mem.Allocator, object_reader: anytype, name: []const u8) !void {
+fn respondBlob(
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    object_reader: anytype,
+    name: []const u8,
+    blob_oid: []const u8,
+) !void {
+    const total_size = object_reader.header().size;
+    var etag_buf: [66]u8 = undefined;
+    const etag = try std.fmt.bufPrint(&etag_buf, "\"{s}\"", .{blob_oid});
+
+    if (getHeader(request, "if-none-match")) |value| if (std.mem.indexOf(u8, value, etag) != null) {
+        return request.respond("", .{
+            .status = .not_modified,
+            .extra_headers = &.{
+                .{ .name = "etag", .value = etag },
+                .{ .name = "accept-ranges", .value = "bytes" },
+            },
+        });
+    };
+
+    const start = resumeOffset(request, etag, total_size);
+
     const content_type = inlineContentType(name);
     const encoded_name = try ui.urlEncodeRef(allocator, name);
     defer allocator.free(encoded_name);
     const disposition = try allocator.print("{s}; filename*=UTF-8''{s}", .{ if (content_type == null) "attachment" else "inline", encoded_name });
     defer allocator.free(disposition);
 
-    var send_buf: [8192]u8 = undefined;
+    var content_range_buf: [72]u8 = undefined;
+    const headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = content_type orelse "application/octet-stream" },
+        .{ .name = "content-disposition", .value = disposition },
+        // served bytes are never sniffed into a type that could run as
+        // script on this origin
+        .{ .name = "x-content-type-options", .value = "nosniff" },
+        .{ .name = "accept-ranges", .value = "bytes" },
+        .{ .name = "etag", .value = etag },
+        .{
+            .name = "content-range",
+            .value = if (start) |s| try std.fmt.bufPrint(&content_range_buf, "bytes {d}-{d}/{d}", .{ s, total_size - 1, total_size }) else "",
+        },
+    };
+    const body_len = total_size - (start orelse 0);
+
+    var send_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&send_buf, .{
-        .content_length = object_reader.header().size,
+        .content_length = body_len,
         .respond_options = .{
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = content_type orelse "application/octet-stream" },
-                .{ .name = "content-disposition", .value = disposition },
-                // served bytes are never sniffed into a type that could run as
-                // script on this origin
-                .{ .name = "x-content-type-options", .value = "nosniff" },
-            },
+            .status = if (start == null) .ok else .partial_content,
+            .extra_headers = headers[0..if (start == null) headers.len - 1 else headers.len],
         },
     });
-    _ = try object_reader.interface.streamRemaining(&body.writer);
+    if (body.isEliding()) {
+        try body.flush();
+        return;
+    }
+
+    if (start) |s| try object_reader.seekTo(s);
+    try object_reader.interface.streamExact64(&body.writer, body_len);
     try body.end();
 }
 
@@ -1640,7 +1688,7 @@ fn sendRaw(
     defer object_reader.deinit();
     // a submodule's commit isn't a blob
     if (object_reader.header().kind != .blob) return respondFileNotFound(request);
-    try respondBlob(request, allocator, &object_reader, name);
+    try respondBlob(request, allocator, &object_reader, name, &blob_oid);
 }
 
 fn respondFileNotFound(request: *std.http.Server.Request) !void {
@@ -1717,7 +1765,7 @@ fn handleAttach(
 
     const target_id_hex = std.fmt.bytesToHex(parts.id_bytes, .lower);
 
-    var body_buf: [4096]u8 = undefined;
+    var body_buf: [64 * 1024]u8 = undefined;
     const blob: evt.Blob = .{ .name = name, .size = size, .reader = try request.readerExpectContinue(&body_buf) };
 
     switch (source.repo_kind) {

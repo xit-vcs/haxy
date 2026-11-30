@@ -88,6 +88,74 @@ test "push clears undo history" {
     try testPushClearUndo(.sha256, 3903, io, allocator);
 }
 
+test "raw file HEAD, Range, and ETag" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const port: u16 = 3951;
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const temp_path = try temp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temp_path);
+
+    var server_process = try runServer(io, allocator, temp_path, port);
+    defer _ = server_process.kill(io);
+
+    const server_path = (try repoOnDiskPath(io, allocator, temp_path, "testrepo", true)).?;
+    defer allocator.free(server_path);
+    var server_repo = try rp.Repo(.xit, .{ .hash = .sha1, .is_test = true }).init(io, allocator, .{ .bare = true, .path = server_path });
+    defer server_repo.deinit(io, allocator);
+
+    const content = try allocator.alloc(u8, 120_000);
+    defer allocator.free(content);
+    var prng = std.Random.DefaultPrng.init(99);
+    prng.random().bytes(content);
+    _ = try commitServer(&server_repo, io, allocator, .{ .files = &.{.{ .path = "data.bin", .content = content }} }, .{ .message = "add data" });
+
+    var client: std.http.Client = .{ .io = io, .allocator = allocator };
+    defer client.deinit();
+    const uri = try std.Uri.parse(std.fmt.comptimePrint("http://127.0.0.1:{}/admin:testrepo/raw/branch:master/path:data.bin", .{port}));
+
+    // HEAD returns full content-length + ETag with no body
+    var etag_buf: [128]u8 = undefined;
+    var etag: []const u8 = "";
+    {
+        var req = try client.request(.HEAD, uri, .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var redirect_buf: [1024]u8 = undefined;
+        var res = try req.receiveHead(&redirect_buf);
+        try std.testing.expectEqual(std.http.Status.ok, res.head.status);
+        try std.testing.expectEqual(@as(?u64, content.len), res.head.content_length);
+        var it = res.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "etag")) {
+                @memcpy(etag_buf[0..h.value.len], h.value);
+                etag = etag_buf[0..h.value.len];
+            }
+        }
+        try std.testing.expect(etag.len > 2);
+    }
+
+    // a resumed download gets the rest of the file
+    var partial: std.Io.Writer.Allocating = .init(allocator);
+    defer partial.deinit();
+    const partial_res = try client.fetch(.{
+        .location = .{ .uri = uri },
+        .extra_headers = &.{
+            .{ .name = "range", .value = "bytes=50000-" },
+            .{ .name = "if-range", .value = etag },
+        },
+        .response_writer = &partial.writer,
+    });
+    try std.testing.expectEqual(std.http.Status.partial_content, partial_res.status);
+    try std.testing.expectEqualSlices(u8, content[50000..], partial.written());
+
+    // matching If-None-Match returns 304
+    const not_mod = try client.fetch(.{ .location = .{ .uri = uri }, .extra_headers = &.{.{ .name = "if-none-match", .value = etag }} });
+    try std.testing.expectEqual(std.http.Status.not_modified, not_mod.status);
+}
+
 fn runServer(
     io: std.Io,
     allocator: std.mem.Allocator,

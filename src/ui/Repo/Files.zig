@@ -31,6 +31,10 @@ const max_markdown_lines = 2000;
 // so selecting a preloaded file shows its contents without a reload.
 const max_preloaded_bytes = 256 * 1024;
 
+// minimum preload budget charged per preloaded file, so directories full of
+// small binary files (which emit 0 lines) still stop preloading promptly.
+const min_preload_file_cost = 4096;
+
 // how many rows a listing holds, for a directory and for search results alike.
 const max_list_entries = 1000;
 
@@ -379,14 +383,27 @@ fn fileEntry(
 ) !Entry {
     var entry: Entry = .{ .name = try aa.dupe(u8, name), .is_dir = false };
     const is_selected = if (selected_file) |sf| std.mem.eql(u8, sf, name) else false;
+    const force_load = is_selected or isReadme(name);
     // the README always loads because it's the default selection.
-    if (preloaded_bytes.* >= max_preloaded_bytes and !is_selected and !isReadme(name)) return entry;
+    if (!force_load and preloaded_bytes.* >= max_preloaded_bytes) return entry;
+
+    // avoid reading unselected files larger than the remaining preload budget.
+    const is_gitlink = if (mode) |m| m.content.object_type == .gitlink else false;
+    if (!force_load and !is_gitlink) {
+        const oid_hex = std.fmt.bytesToHex(oid, .lower);
+        var reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, gpa, &oid_hex) catch return entry;
+        defer reader.deinit();
+        if (reader.header().size > max_preloaded_bytes - preloaded_bytes.*) return entry;
+    }
+
     const file_path = try childDir(aa, dir, name);
     // the url's `line` is 1-based (0 = unset); the window index is 0-based.
     const window_start = if (is_selected) line -| 1 else 0;
     const content = readFileContent(repo_kind, repo_opts, state, io, gpa, aa, file_path, oid, mode, window_start) catch
         FileContent{ .lines = &.{} };
-    for (content.lines) |l| preloaded_bytes.* += l.len;
+    var line_bytes: usize = 0;
+    for (content.lines) |l| line_bytes += l.len;
+    preloaded_bytes.* += @max(min_preload_file_cost, line_bytes);
     entry.lines = content.lines;
     entry.is_binary = content.is_binary;
     entry.window_start = window_start;

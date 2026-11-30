@@ -96,9 +96,9 @@ pub const SSH_OPEN_UNKNOWN_CHANNEL_TYPE: u32 = 3;
 // data type code for CHANNEL_EXTENDED_DATA (stderr)
 pub const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 
-// initial flow-control window we advertise. typical openssh setting; large
-// enough that small interactive sessions never need a WINDOW_ADJUST.
-const initial_recv_window: u32 = 1 << 20;
+// initial flow-control window we advertise. large enough for good WAN
+// throughput on big pushes without waiting on frequent WINDOW_ADJUSTs.
+pub const initial_recv_window: u32 = 4 << 20;
 const max_packet_size: u32 = 32768;
 // ceiling on unread CHANNEL_DATA held for the consumer. window credit is only
 // ever restored up to what's left of this, so the peer can't send more than

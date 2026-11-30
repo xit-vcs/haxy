@@ -126,7 +126,7 @@ pub fn runListener(
 
             // timed peeks need room for a complete encrypted packet
             var recv_buf: [ssh.packet_buffer_size]u8 = undefined;
-            var send_buf: [4096]u8 = undefined;
+            var send_buf: [ssh.packet_buffer_size]u8 = undefined;
             var stream_reader = stream.reader(ctx.io, &recv_buf);
             var stream_writer = stream.writer(ctx.io, &send_buf);
             ssh.handleConnection(
@@ -423,8 +423,8 @@ fn runGitSession(handler: *const SessionHandler, sess: *ssh.SessionCtx, exec: ss
 
     // the repo's pack functions consume the channel like any other stream.
     // whatever they leave buffered is flushed before the exit status goes out.
-    var reader_buf: [4096]u8 = undefined;
-    var writer_buf: [4096]u8 = undefined;
+    var reader_buf: [32768]u8 = undefined;
+    var writer_buf: [32768]u8 = undefined;
     var reader = ssh.SessionReader.init(sess, &reader_buf);
     var writer = ssh.SessionWriter.init(sess, &writer_buf);
     defer writer.interface.flush() catch {};

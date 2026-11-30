@@ -123,9 +123,10 @@ fn handleGitRequest(
     const repo_path = try evt.repoPath(allocator, users_path, &location.owner_id, &location.repo_id);
     defer allocator.free(repo_path);
 
+    const max_upload_pack_body = 16 * 1024 * 1024;
     const body = if (request.head.method == .POST) blk: {
         const reader = try request.readerExpectContinue(&.{});
-        break :blk try reader.allocRemaining(allocator, .unlimited);
+        break :blk try reader.allocRemaining(allocator, .limited(max_upload_pack_body));
     } else try allocator.dupe(u8, "");
     defer allocator.free(body);
 

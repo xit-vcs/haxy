@@ -52,18 +52,20 @@ test "nextEvent restores credit after a full background input buffer" {
     defer ctx.deinit();
     // state left by writeBytes when it fills the input buffer while waiting
     // for send credit. the next event must let the peer send again.
-    try ctx.sess.incoming_buffer.appendNTimes(allocator, 'x', 1 << 20);
+    try ctx.sess.incoming_buffer.appendNTimes(allocator, 'x', proto.initial_recv_window);
     ctx.channel.local_window = 0;
     const event = try ctx.sess.nextEvent();
     defer allocator.free(event.data);
-    try std.testing.expectEqual(1 << 20, event.data.len);
-    try std.testing.expectEqual(1 << 20, ctx.channel.local_window);
+    try std.testing.expectEqual(proto.initial_recv_window, event.data.len);
+    try std.testing.expectEqual(proto.initial_recv_window, ctx.channel.local_window);
 
     var output = std.Io.Reader.fixed(ctx.writer.buffered());
     var receiver = proto.Cipher.init(&TestSession.key, 0);
     const adjust = try receiver.readPacket(allocator, &output);
     defer allocator.free(adjust);
-    try std.testing.expectEqualSlices(u8, &.{ proto.SSH_MSG_CHANNEL_WINDOW_ADJUST, 0, 0, 0, 7, 0, 0x10, 0, 0 }, adjust);
+    var expected: [9]u8 = .{ proto.SSH_MSG_CHANNEL_WINDOW_ADJUST, 0, 0, 0, 7, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, expected[5..9], proto.initial_recv_window, .big);
+    try std.testing.expectEqualSlices(u8, &expected, adjust);
 }
 
 test "channel close is acknowledged once, unlike channel EOF or transport EOF" {
