@@ -985,8 +985,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cli) {
-        var stdout_writer = std.Io.File.stdout().writer(io, &.{});
-        var stderr_writer = std.Io.File.stderr().writer(io, &.{});
+        var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+        var stderr_writer = std.Io.File.stderr().writerStreaming(io, &.{});
         const run_opts = hx.main.RunOpts{ .out = &stdout_writer.interface, .err = &stderr_writer.interface };
 
         const Runnable = struct {

@@ -38,8 +38,8 @@ pub fn main(init: std.process.Init) !u8 {
         try args.append(allocator, arg);
     }
 
-    var stdout_writer = std.Io.File.stdout().writer(io, &.{});
-    var stderr_writer = std.Io.File.stderr().writer(io, &.{});
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &.{});
 
     var environ_map = try std.process.Environ.createMap(init.minimal.environ, allocator);
     defer environ_map.deinit();
