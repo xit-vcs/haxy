@@ -2195,10 +2195,11 @@ fn isUnreserved(c: u8) bool {
 }
 
 // percent-encode a ref name for use as a single url path segment.
-pub fn urlEncodeRef(aa: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(aa);
+pub fn urlEncodeRef(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
     try std.Uri.Component.percentEncode(&out.writer, raw, isUnreserved);
-    return out.written();
+    return try out.toOwnedSlice();
 }
 
 // a resolved ref/oid for a repo opened with `repo_kind`/`repo_opts`
