@@ -204,7 +204,7 @@ fn handleRequest(
                             .user => handleUserSettings(io, request, allocator, base, server.admin_repo_path, server.users_path, server.session_store),
                             .addkey => handleUserKeyAdd(io, request, allocator, base, server.admin_repo_path, server.users_path, server.session_store),
                             .removekey => handleUserKeyRemove(io, request, allocator, base, server.admin_repo_path, server.users_path, server.session_store),
-                            .delete => handleDelete(io, request, allocator, base, server),
+                            .delete => handleDelete(io, request, allocator, path, server, error_writer),
                             .settings => handleRepoSettings(io, request, allocator, path, host),
                             .grant => handleMembers(io, request, allocator, base, host, .grant),
                             .revoke => handleMembers(io, request, allocator, base, host, .revoke),
@@ -1084,7 +1084,7 @@ fn handleUserKeyRemove(
 
 // delete the repo, fork or user the delete tab url `base` names, as its main
 // owner. a failure goes back to the tab.
-fn handleDelete(io: std.Io, request: *std.http.Server.Request, allocator: std.mem.Allocator, base: []const u8, server: @FieldType(Host, "server")) !void {
+fn handleDelete(io: std.Io, request: *std.http.Server.Request, allocator: std.mem.Allocator, base: []const u8, server: @FieldType(Host, "server"), error_writer: *std.Io.Writer) !void {
     const user_id = requestUserId(request, server.session_store) orelse return respondLoginRequired(request);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1101,6 +1101,7 @@ fn handleDelete(io: std.Io, request: *std.http.Server.Request, allocator: std.me
 
     // copied before the body read, which invalidates the request's headers
     const token = if (getCookieValue(request, cookie_name)) |value| try arena.allocator().dupe(u8, value) else null;
+    const client = try arena.allocator().dupe(u8, serve_http.findHeader(request, "x-forwarded-for") orelse "-");
     const body = try readFormBody(request, allocator);
     defer allocator.free(body);
     const confirm = (try parseFormField(arena.allocator(), body, "confirm")) orelse "";
@@ -1111,6 +1112,7 @@ fn handleDelete(io: std.Io, request: *std.http.Server.Request, allocator: std.me
         else => return err,
     };
     if (failure) |value| return respondFormFailure(request, allocator, server.session_store, base, .{ .delete = .{ .failure = value, .target = std.meta.activeTag(target), .confirm = confirm } });
+    serve_common.logError(io, error_writer, "web delete: ip={s} user={s} target={f}\n", .{ client, user.event.name, target });
 
     switch (target) {
         .repo, .fork => {

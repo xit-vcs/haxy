@@ -38,6 +38,15 @@ pub const Target = union(enum) {
             .fork => |f| f.identity,
         };
     }
+
+    // the target as the server log names it
+    pub fn format(self: Target, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .repo => |name| try writer.print("repo {s}", .{name}),
+            .fork => |f| try writer.print("fork {s}+{s}", .{ f.identity, &f.id }),
+            .user => |name| try writer.print("user {s}", .{name}),
+        }
+    }
 };
 
 // delete `target` as `user_id`, its main owner, when `typed` is its confirm
@@ -114,7 +123,7 @@ pub const View = struct {
     const password_index = 1;
     const submit_index = 2;
 
-    // `route` is the delete tab's route, which the form posts under
+    // `route` is the delete tab's route, which the form posts to
     pub fn init(allocator: std.mem.Allocator, data: Self, session: *ui.Session, route: ui.RoutablePage) !View {
         const aa = session.page_arena.allocator();
         const url = try route.toUrl(session.page_arena);
@@ -125,7 +134,7 @@ pub const View = struct {
 
         var box = try wgt.Box(ui.Widget).init(allocator, .{ .border = null, .direction = .vert });
         errdefer box.deinit(allocator);
-        box.getFocus().kind = .{ .custom = try aa.print("form:{s}/delete", .{url}) };
+        box.getFocus().kind = .{ .custom = try aa.print("form:{s}", .{url}) };
 
         var control_ids: [3]usize = undefined;
         {
@@ -239,6 +248,7 @@ pub const View = struct {
             self.session.data.form_feedback = .{ .delete = .{ .failure = value, .target = std.meta.activeTag(self.target), .confirm = try self.session.arena.allocator().dupe(u8, confirm) } };
             return;
         }
+        self.session.logServer("delete", "user={s} target={f}", .{ self.session.data.user_name orelse "-", self.target });
 
         switch (self.target) {
             .repo, .fork => {
