@@ -596,7 +596,8 @@ fn testPushFork(
     const base_oid = blk: {
         var target_repo = try rp.Repo(.xit, repo_opts).init(io, allocator, .{ .bare = true, .path = target_path });
         defer target_repo.deinit(io, allocator);
-        break :blk try commitServer(&target_repo, io, allocator, .{ .files = &.{.{ .path = "main.txt", .content = "base contents\n" }} }, .{ .author = "admin <admin@example.test>", .message = "initial code" });
+        // the large file has more than one chunk, so the fork copies a segment
+        break :blk try commitServer(&target_repo, io, allocator, .{ .files = &.{ .{ .path = "main.txt", .content = "base contents\n" }, .{ .path = "large.bin", .content = &@as([70000]u8, @splat('x')) } } }, .{ .author = "admin <admin@example.test>", .message = "initial code" });
     };
 
     const other_path = (try repoOnDiskPath(io, allocator, temp_path, "other", true)).?;

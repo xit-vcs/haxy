@@ -52,7 +52,7 @@ The data directory
 
 * Backing up the data dir is enough to back up the whole instance. Since all project metadata is stored in the repos themselves (see [event.md](event.md)), there is no separate database to dump.
 
-* When someone makes a new repo with "copy repo" or makes a new patch that forks the repo, haxy copies that repo's database file. On most filesystems that is a full copy, so a fork of a big repo costs just as much disk as the original. However, haxy copies with `copy_file_range`, which makes a reflink on filesystems that support them, such as XFS and Btrfs. A reflinked copy is nearly instant and shares its blocks with the original until one of them changes. It's worth putting the data dir on one of these filesystems.
+* When someone makes a new repo with "copy repo" or makes a new patch that forks the repo, haxy copies that repo's files. On most filesystems that is a full copy, so a fork of a big repo costs just as much disk as the original. However, haxy copies with `copy_file_range`, which makes a reflink on filesystems that support them, such as XFS and Btrfs. A reflinked copy is nearly instant and shares its blocks with the original until one of them changes. It's worth putting the data dir on one of these filesystems.
 
 Customizing the web UI
 

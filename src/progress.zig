@@ -22,9 +22,9 @@ pub const Sideband = struct {
     sess: ?*ssh.SessionCtx = null,
     // set once it has hung up, so the phase in flight can stop too
     gone: bool = false,
-    // a pushed repo's db and the size it may grow to
+    // a pushed repo's storage and the size it may grow to
     size_limit: ?SizeLimit = null,
-    // set once the db outgrew size_limit, so the phase in flight can stop too
+    // set once the repo outgrew size_limit, so the phase in flight can stop too
     too_large: bool = false,
     label: []const u8 = "Processing commits",
     count: usize = 0,
@@ -39,13 +39,41 @@ pub const Sideband = struct {
 
     pub const SizeLimit = struct {
         file: std.Io.File,
+        repo_dir: std.Io.Dir,
         max: u64,
+        // the segments below `highest`, which a push never changes
+        lower_size: u64,
+        // a push appends only to this segment and the ones it starts after it
+        highest: u32,
+
+        // made under the push's lock, so no gc or other push changes the segments after
+        pub fn init(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, repo_dir: std.Io.Dir, segment_files: *xit.chunk.SegmentFiles, max: u64) !SizeLimit {
+            const segments = try xit.chunk.listSegments(io, allocator, repo_dir);
+            defer allocator.free(segments);
+            var lower_size: u64 = 0;
+            for (segments[0..segments.len -| 1]) |segment| lower_size += segment.size;
+            // a repo with no segments starts at 0
+            const highest: xit.chunk.Segment = if (segments.len > 0) segments[segments.len - 1] else .{ .number = 0, .size = 0 };
+            // the size is only checked between objects, so xit holds what the
+            // push appends within one to what is left
+            segment_files.append_limit = max -| (try file.length(io) + lower_size + highest.size);
+            return .{ .file = file, .repo_dir = repo_dir, .max = max, .lower_size = lower_size, .highest = highest.number };
+        }
     };
 
-    // fail once the pushed repo's db has outgrown its limit
+    // fail once the pushed repo's db and segments have outgrown its limit
     pub fn checkSize(self: *Sideband, io: std.Io) !void {
         const limit = self.size_limit orelse return;
-        if (try limit.file.length(io) <= limit.max) return;
+        var size = limit.lower_size + try limit.file.length(io);
+        for (limit.highest..std.math.maxInt(u32)) |number| {
+            var path_buffer: [32]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buffer, "segments/{d}", .{number});
+            size += (limit.repo_dir.statFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => break,
+                else => |e| return e,
+            }).size;
+        }
+        if (size <= limit.max) return;
         self.too_large = true;
         return error.RepoTooLarge;
     }
@@ -56,7 +84,7 @@ pub const Sideband = struct {
     // fights with the client's own upload bar over the same row.
     fn reported(kind: rp.ProgressKind) bool {
         return switch (kind) {
-            .writing_object, .checking_object, .walking_commit, .preparing_patch_walk, .walking_patch, .enumerating_object, .compressing_object, .writing_patch, .pruning_database, .compacting_database => true,
+            .writing_object, .checking_object, .walking_commit, .preparing_patch_walk, .walking_patch, .enumerating_object, .compressing_object, .writing_patch, .pruning_database, .compacting_database, .rewriting_segments => true,
             .writing_object_from_pack, .sending_bytes, .receiving_bytes => false,
         };
     }
@@ -85,12 +113,13 @@ pub const Sideband = struct {
                     .compressing_object => self.label = "Compressing objects",
                     .pruning_database => self.label = "Pruning database",
                     .compacting_database => self.label = "Compacting database",
+                    .rewriting_segments => self.label = "Rewriting segments",
                     else => {},
                 }
                 self.total = start.estimated_total_items;
                 self.count = 0;
                 self.step = 0;
-                self.bytes = start.kind == .compacting_database;
+                self.bytes = start.kind == .compacting_database or start.kind == .rewriting_segments;
             },
             .complete_one => |kind| {
                 if (!reported(kind)) return;
@@ -134,6 +163,11 @@ pub const Sideband = struct {
             try std.fmt.bufPrint(&buffer, "{s}: {d}% ({d}/{d}){s}", .{ self.label, step, self.count, self.total, suffix })
         else
             try std.fmt.bufPrint(&buffer, "{s}: {d}{s}", .{ self.label, self.count, suffix });
+        try self.send(text);
+    }
+
+    // write a line to the client, or to the terminal
+    pub fn send(self: *Sideband, text: []const u8) !void {
         if (self.response) |response| {
             try response.progress(self.writer, text);
         } else if (self.terminal) {

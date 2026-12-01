@@ -220,7 +220,6 @@ pub fn receivePackAndConsume(
         .response = &response,
         .writer = writer,
         .sess = sess,
-        .size_limit = if (max_repo_size) |max| .{ .file = repo.core.db_file, .max = max } else null,
     };
     // the moment index the pushed events were consumed into
     var moment_index: ?u64 = null;
@@ -295,6 +294,9 @@ pub fn receivePackAndConsume(
     const result = blk: {
         try lockForPush(io, repo.core.db_file, sess);
         defer repo.core.db_file.unlock(io);
+        if (max_repo_size) |max| sideband.size_limit = try .init(io, allocator, repo.core.db_file, repo.core.repo_dir, &repo.core.segment_files, max);
+        // what is left was measured under this lock, so it ends with it
+        defer repo.core.segment_files.append_limit = null;
 
         // read under the lock, so no other push lands in between
         const before = repo.core.latestMoment() catch |err| switch (err) {
@@ -390,7 +392,12 @@ pub fn clearUndoHistory(comptime repo_opts: rp.RepoOpts(.xit), io: std.Io, alloc
     else |_|
         &.{};
     defer allocator.free(roots);
-    _ = try repo.garbageCollect(io, allocator, .{ .extra_roots = roots }, sideband);
+    const result = try repo.garbageCollect(io, allocator, .{ .extra_roots = roots }, sideband);
+    // another open repo may still read the old segments
+    if (result.size_waiting > 0) {
+        var buffer: [128]u8 = undefined;
+        sideband.send(try std.fmt.bufPrint(&buffer, "{Bi:.1} of old segments wait for a later gc, since the repo is open elsewhere\n", .{result.size_waiting})) catch {};
+    }
 }
 
 pub fn receiveFork(
@@ -448,7 +455,6 @@ pub fn receiveFork(
         .response = &response,
         .writer = writer,
         .sess = sess,
-        .size_limit = if (max_repo_size) |max| .{ .file = fork_repo.core.db_file, .max = max } else null,
     };
 
     // execute a transaction that receives the push and materializes its revision
@@ -553,6 +559,9 @@ pub fn receiveFork(
 
         try lockForPush(io, fork_repo.core.db_file, sess);
         defer fork_repo.core.db_file.unlock(io);
+        if (max_repo_size) |max| sideband.size_limit = try .init(io, allocator, fork_repo.core.db_file, fork_repo.core.repo_dir, &fork_repo.core.segment_files, max);
+        // what is left was measured under this lock, so it ends with it
+        defer fork_repo.core.segment_files.append_limit = null;
 
         const history = try DB.ArrayList(.read_write).init(fork_repo.core.db.rootCursor());
         break :blk history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{

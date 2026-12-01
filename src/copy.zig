@@ -12,13 +12,38 @@ pub const undo_action = "haxy/copy";
 // the history index of the transaction that made the repo a copy
 const index_key = "haxy/copy-index";
 
-// stream `source`'s db into a new db in `repo_dir`
-pub fn copyDb(io: std.Io, source: std.Io.File, repo_dir: std.Io.Dir) !void {
+// copy `source`'s db and the segments in `source_dir` into `repo_dir`
+pub fn copyDb(io: std.Io, allocator: std.mem.Allocator, source: std.Io.File, source_dir: std.Io.Dir, repo_dir: std.Io.Dir) !void {
+    // held through the segments too, so no writer appends to them meanwhile
     try source.lock(io, .shared);
     defer source.unlock(io);
+    try copyFile(io, source, repo_dir, "db");
 
+    const segments = try xit.chunk.listSegments(io, allocator, source_dir);
+    defer allocator.free(segments);
+    if (segments.len == 0) return;
+    var source_segments_dir = try source_dir.openDir(io, "segments", .{});
+    defer source_segments_dir.close(io);
+    var segments_dir = try repo_dir.createDirPathOpen(io, "segments", .{});
+    defer segments_dir.close(io);
+    for (segments, 0..) |segment, index| {
+        var name_buffer: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "{d}", .{segment.number});
+        // a segment below the highest never changes, so both repos share it,
+        // unless it can't be linked. both append to the highest, so each
+        // needs its own.
+        if (index + 1 < segments.len) {
+            if (source_segments_dir.hardLink(name, segments_dir, name, io, .{})) |_| continue else |_| {}
+        }
+        const file = try source_segments_dir.openFile(io, name, .{});
+        defer file.close(io);
+        try copyFile(io, file, segments_dir, name);
+    }
+}
+
+fn copyFile(io: std.Io, source: std.Io.File, dir: std.Io.Dir, name: []const u8) !void {
     // file to file streaming uses copy_file_range, which reflinks where the filesystem can
-    const destination = try repo_dir.createFile(io, "db", .{ .exclusive = true, .read = true });
+    const destination = try dir.createFile(io, name, .{ .exclusive = true, .read = true });
     defer destination.close(io);
     var read_buffer: [64 * 1024]u8 = undefined;
     var write_buffer: [64 * 1024]u8 = undefined;
@@ -67,7 +92,7 @@ fn copyRepo(
         defer allocator.free(repo_dir_path);
         var repo_dir = try std.Io.Dir.cwd().createDirPathOpen(io, repo_dir_path, .{});
         defer repo_dir.close(io);
-        try copyDb(io, source.core.db_file, repo_dir);
+        try copyDb(io, allocator, source.core.db_file, source.core.repo_dir, repo_dir);
     }
 
     var repo = try rp.Repo(.xit, repo_opts).open(io, allocator, .{ .path = path, .require_repo_root = true });

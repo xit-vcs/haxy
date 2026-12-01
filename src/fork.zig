@@ -147,7 +147,7 @@ fn copyTarget(
     var fork_repo_dir = try fork_dir.createDirPathOpen(io, ".xit", .{});
     defer fork_repo_dir.close(io);
 
-    try copy.copyDb(io, target_repo.core.db_file, fork_repo_dir);
+    try copy.copyDb(io, allocator, target_repo.core.db_file, target_repo.core.repo_dir, fork_repo_dir);
 
     var fork_repo = try rp.Repo(.xit, repo_opts).open(io, allocator, .{ .path = fork_path, .require_repo_root = true });
     defer fork_repo.deinit(io, allocator);
