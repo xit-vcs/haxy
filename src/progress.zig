@@ -39,41 +39,31 @@ pub const Sideband = struct {
 
     pub const SizeLimit = struct {
         file: std.Io.File,
-        repo_dir: std.Io.Dir,
+        segment_files: *xit.chunk.SegmentFiles,
         max: u64,
-        // the segments below `highest`, which a push never changes
-        lower_size: u64,
-        // a push appends only to this segment and the ones it starts after it
-        highest: u32,
+        // the segments' size when the push began
+        segments_size: u64,
+        // what the push could append to the segments when it began
+        append_limit: u64,
 
         // made under the push's lock, so no gc or other push changes the segments after
         pub fn init(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, repo_dir: std.Io.Dir, segment_files: *xit.chunk.SegmentFiles, max: u64) !SizeLimit {
-            const segments = try xit.chunk.listSegments(io, allocator, repo_dir);
-            defer allocator.free(segments);
-            var lower_size: u64 = 0;
-            for (segments[0..segments.len -| 1]) |segment| lower_size += segment.size;
-            // a repo with no segments starts at 0
-            const highest: xit.chunk.Segment = if (segments.len > 0) segments[segments.len - 1] else .{ .number = 0, .size = 0 };
+            const segments_size = try xit.chunk.segmentsSize(io, allocator, repo_dir);
             // the size is only checked between objects, so xit holds what the
             // push appends within one to what is left
-            segment_files.append_limit = max -| (try file.length(io) + lower_size + highest.size);
-            return .{ .file = file, .repo_dir = repo_dir, .max = max, .lower_size = lower_size, .highest = highest.number };
+            const append_limit = max -| (try file.length(io) + segments_size);
+            segment_files.append_limit = append_limit;
+            return .{ .file = file, .segment_files = segment_files, .max = max, .segments_size = segments_size, .append_limit = append_limit };
         }
     };
 
     // fail once the pushed repo's db and segments have outgrown its limit
     pub fn checkSize(self: *Sideband, io: std.Io) !void {
         const limit = self.size_limit orelse return;
-        var size = limit.lower_size + try limit.file.length(io);
-        for (limit.highest..std.math.maxInt(u32)) |number| {
-            var path_buffer: [32]u8 = undefined;
-            const path = try std.fmt.bufPrint(&path_buffer, "segments/{d}", .{number});
-            size += (limit.repo_dir.statFile(io, path, .{}) catch |err| switch (err) {
-                error.FileNotFound => break,
-                else => |e| return e,
-            }).size;
-        }
-        if (size <= limit.max) return;
+        // xit counts down what is left as the push appends to the segments,
+        // so their size is known without looking at them
+        const appended = limit.append_limit - (limit.segment_files.append_limit orelse unreachable);
+        if (try limit.file.length(io) + limit.segments_size + appended <= limit.max) return;
         self.too_large = true;
         return error.RepoTooLarge;
     }

@@ -295,8 +295,12 @@ pub fn receivePackAndConsume(
         try lockForPush(io, repo.core.db_file, sess);
         defer repo.core.db_file.unlock(io);
         if (max_repo_size) |max| sideband.size_limit = try .init(io, allocator, repo.core.db_file, repo.core.repo_dir, &repo.core.segment_files, max);
-        // what is left was measured under this lock, so it ends with it
-        defer repo.core.segment_files.append_limit = null;
+        // the limit was measured under this lock, so it ends with it. the gc of
+        // an undo push then runs without one, as it only shrinks the repo.
+        defer {
+            sideband.size_limit = null;
+            repo.core.segment_files.append_limit = null;
+        }
 
         // read under the lock, so no other push lands in between
         const before = repo.core.latestMoment() catch |err| switch (err) {
@@ -328,8 +332,6 @@ pub fn receivePackAndConsume(
         // a refused push has already written the report saying why
         error.CancelTransaction => return response.finish(writer, null),
         error.ClearUndoHistory => {
-            // gc only shrinks the repo, so it may run on one over the size limit
-            sideband.size_limit = null;
             clearUndoHistory(repo_opts, io, allocator, repo, &sideband) catch |clear_err| {
                 response.finish(writer, @errorName(clear_err)) catch {};
                 return clear_err;
@@ -560,8 +562,11 @@ pub fn receiveFork(
         try lockForPush(io, fork_repo.core.db_file, sess);
         defer fork_repo.core.db_file.unlock(io);
         if (max_repo_size) |max| sideband.size_limit = try .init(io, allocator, fork_repo.core.db_file, fork_repo.core.repo_dir, &fork_repo.core.segment_files, max);
-        // what is left was measured under this lock, so it ends with it
-        defer fork_repo.core.segment_files.append_limit = null;
+        // the limit was measured under this lock, so it ends with it
+        defer {
+            sideband.size_limit = null;
+            fork_repo.core.segment_files.append_limit = null;
+        }
 
         const history = try DB.ArrayList(.read_write).init(fork_repo.core.db.rootCursor());
         break :blk history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{
