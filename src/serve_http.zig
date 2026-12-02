@@ -90,6 +90,8 @@ fn handleGitRequest(
     const request_method = normalizeMethod(request.head.method);
     const content_type = try allocator.dupe(u8, findHeader(request, "content-type") orelse "");
     defer allocator.free(content_type);
+    const content_encoding = try allocator.dupe(u8, findHeader(request, "content-encoding") orelse "");
+    defer allocator.free(content_encoding);
     const has_remote_user = findHeader(request, "authorization") != null;
     const protocol_version = xit.net_server_common.parseProtocolVersion(findHeader(request, "git-protocol"));
     // read before the body read, which invalidates the request's headers
@@ -141,6 +143,7 @@ fn handleGitRequest(
         .suffix = suffix,
         .query_string = if (uri.query) |q| q.percent_encoded else "",
         .content_type = content_type,
+        .content_encoding = content_encoding,
         .has_remote_user = has_remote_user,
         .protocol_version = protocol_version,
     };
