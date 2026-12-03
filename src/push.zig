@@ -243,6 +243,13 @@ pub fn receivePackAndConsume(
             var moment = try DB.HashMap(.read_write).init(cursor.*);
             const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
 
+            // a push that fails gives back what it appended to the segments.
+            // an error from here means the transaction can't commit, and the
+            // push still holds its lock, so nothing names those records.
+            const segments = try xit.chunk.listSegments(ctx.io, ctx.allocator, ctx.core.repo_dir);
+            defer ctx.allocator.free(segments);
+            errdefer xit.chunk.truncateSegments(&ctx.core.segment_files, ctx.io, ctx.allocator, ctx.core.repo_dir, segments) catch {};
+
             var receive_options = ctx.options;
             receive_options.applied_ref_updates = ctx.updates;
             receive_options.deferred_response = ctx.response;
@@ -483,9 +490,16 @@ pub fn receiveFork(
             sideband: *progress.Sideband,
 
             pub fn run(ctx: @This(), cursor: *DB.Cursor(.read_write)) !void {
-                // receive the branch update
                 var moment = try DB.HashMap(.read_write).init(cursor.*);
                 const state = State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
+
+                // a push that fails gives back what it appended to the
+                // segments, as a push to a repo does
+                const segments = try xit.chunk.listSegments(ctx.io, ctx.allocator, ctx.core.repo_dir);
+                defer ctx.allocator.free(segments);
+                errdefer xit.chunk.truncateSegments(&ctx.core.segment_files, ctx.io, ctx.allocator, ctx.core.repo_dir, segments) catch {};
+
+                // receive the branch update
                 try xit.net_server_receive_pack.run(.xit, repo_opts, state, ctx.io, ctx.allocator, ctx.reader, ctx.writer, .{ .is_stateless = true, .allowed_ref = "refs/heads/" ++ fork.ref.name, .deferred_response = ctx.response }, ctx.sideband);
                 try writeReceivedPatches(repo_opts, state, ctx.io, ctx.allocator, ctx.response, ctx.writer);
                 if (ctx.sideband.gone) return error.ClientGone;
