@@ -1558,7 +1558,7 @@ fn resumeOffset(request: *std.http.Server.Request, etag: []const u8, total: u64)
     return if (start < total) start else null;
 }
 
-// stream a blob named `name`: an image shows inline, anything else downloads
+// stream a blob named `name`: an image or markdown shows inline, anything else downloads
 fn respondBlob(
     request: *std.http.Server.Request,
     allocator: std.mem.Allocator,
@@ -1622,8 +1622,8 @@ fn respondBlob(
     try body.end();
 }
 
-// the images a browser renders safely inline. anything else downloads as
-// opaque bytes, so a served page can't run on this origin.
+// the images and plain text a browser renders safely inline. anything else
+// downloads as opaque bytes, so a served page can't run on this origin.
 fn inlineContentType(name: []const u8) ?[]const u8 {
     const types = [_]struct { ext: []const u8, value: []const u8 }{
         .{ .ext = ".png", .value = "image/png" },
@@ -1631,6 +1631,8 @@ fn inlineContentType(name: []const u8) ?[]const u8 {
         .{ .ext = ".jpeg", .value = "image/jpeg" },
         .{ .ext = ".gif", .value = "image/gif" },
         .{ .ext = ".webp", .value = "image/webp" },
+        .{ .ext = ".md", .value = "text/plain; charset=utf-8" },
+        .{ .ext = ".markdown", .value = "text/plain; charset=utf-8" },
     };
     for (types) |entry| {
         if (name.len > entry.ext.len and std.ascii.eqlIgnoreCase(name[name.len - entry.ext.len ..], entry.ext)) return entry.value;
