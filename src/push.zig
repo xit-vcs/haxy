@@ -260,6 +260,10 @@ pub fn receivePackAndConsume(
             // clearing writes nothing here, and runs once this transaction
             // lets go of the lock.
             const applied = ctx.updates.items.items;
+            // a push that changed no ref, because each was refused or none was
+            // sent, leaves nothing behind: no transaction, no undo entry, and
+            // none of what its pack stored
+            if (applied.len == 0) return error.CancelTransaction;
             if (applied.len == 1 and std.mem.eql(u8, applied[0].ref_name, clear_undo_ref)) return error.ClearUndoHistory;
             try adoptPushedBranch(repo_opts, state, ctx.io, applied);
             try writeReceivedPatches(repo_opts, state, ctx.io, ctx.allocator, ctx.response, ctx.writer);
