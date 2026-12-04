@@ -964,9 +964,7 @@ pub fn appendDetails(_: *const Self, allocator: std.mem.Allocator, box: *wgt.Box
                 .label = " merge this patch locally ",
             },
         };
-        var copyable_text = try ui.widget.CopyableText.init(allocator, session, if (entry.target_deleted) choices[1..] else &choices, 0);
-        errdefer copyable_text.deinit(allocator);
-        try box.children.put(allocator, copyable_text.getFocus().id, .{ .widget = .{ .copyable_text = copyable_text }, .rect = null, .min_size = null });
+        try addCopyableText(allocator, box, session, if (entry.target_deleted) choices[1..] else &choices);
     };
     if (entry.record.event.source_branch) |branch| {
         var source = try wgt.TextBox.init(allocator, branch, .{ .top_label = .{ .text = " source branch " }, .border = .single, .round_corners = true, .wrap_kind = .none });
@@ -986,9 +984,22 @@ pub fn appendDetails(_: *const Self, allocator: std.mem.Allocator, box: *wgt.Box
             .label = if (status_kind == .merged) " target branch this patch was merged into " else " target branch this patch will go to ",
         },
     };
-    var copyable_text = try ui.widget.CopyableText.init(allocator, session, fields[@intFromBool(entry.revision_oid.len == 0)..], 0);
-    errdefer copyable_text.deinit(allocator);
-    try box.children.put(allocator, copyable_text.getFocus().id, .{ .widget = .{ .copyable_text = copyable_text }, .rect = null, .min_size = null });
+    try addCopyableText(allocator, box, session, fields[@intFromBool(entry.revision_oid.len == 0)..]);
+}
+
+// a copyable text in a row of its own, which scrolls sideways in a pane narrower than it
+fn addCopyableText(allocator: std.mem.Allocator, box: *wgt.Box(ui.Widget), session: *ui.Session, choices: []const ui.widget.CopyableText.Choice) !void {
+    var scroll = try ui.widget.HeaderScroll.init(allocator, session);
+    errdefer scroll.deinit(allocator);
+    {
+        var copyable_text = try ui.widget.CopyableText.init(allocator, session, choices, 0);
+        errdefer copyable_text.deinit(allocator);
+        const min_width = copyable_text.minWidth();
+        const row = scroll.row();
+        row.getFocus().child_id = copyable_text.getFocus().id;
+        try row.children.put(allocator, copyable_text.getFocus().id, .{ .widget = .{ .copyable_text = copyable_text }, .rect = null, .min_size = .{ .width = min_width, .height = 3 }, .max_size = .{ .width = min_width, .height = 3 } });
+    }
+    try box.children.put(allocator, scroll.getFocus().id, .{ .widget = .{ .header_scroll = scroll }, .rect = null, .min_size = null });
 }
 
 // tabs switching between the patches page's views

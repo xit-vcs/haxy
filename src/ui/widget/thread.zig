@@ -1168,7 +1168,9 @@ pub fn Detail(comptime kind: evt.EventKind, comptime Data: type) type {
             const child_index = self.focusedChild(root_focus) orelse return;
             const inner_box = self.inner();
             const child_id = inner_box.children.keys()[child_index];
-            const child = &inner_box.children.values()[child_index].widget;
+            const row_widget = &inner_box.children.values()[child_index].widget;
+            // past the tool row, a scrolling row holds a patch's copyable text
+            const child = if (row_widget.* == .header_scroll) &row_widget.header_scroll.row().children.values()[0].widget else row_widget;
 
             if (child_id == self.title_id) {
                 switch (key) {
@@ -1573,7 +1575,8 @@ pub fn Detail(comptime kind: evt.EventKind, comptime Data: type) type {
             for (inner_box.children.values(), 0..) |*child, child_index| {
                 const row: ?*wgt.Box(Widget) = switch (child.widget) {
                     .box => |*box| box,
-                    .header_scroll => |*tool_row| tool_row.row(),
+                    // a later one holds a copyable text, which takes focus as a whole
+                    .header_scroll => |*tool_row| if (child_index == tool_row_index) tool_row.row() else null,
                     else => null,
                 };
                 if (row) |box| {
