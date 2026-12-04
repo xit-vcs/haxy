@@ -382,9 +382,15 @@ pub fn main(init: std.process.Init) !void {
                 const doc = try repo_dir.createFile(io, "docs/dev/contribute.md", .{});
                 defer doc.close(io);
                 try doc.writeStreamingAll(io, "To contribute, please make a pull request");
+
+                // a file large enough for the files tab to offer its hf download. all zeroes, so
+                // its chunks are the same one and each repo stores it in a few kilobytes.
+                const model = try repo_dir.createFile(io, "model.bin", .{});
+                defer model.close(io);
+                try model.setLength(io, ui.Repo.Files.large_file_size + 1);
             }
 
-            try template_repo.add(io, allocator, &.{ "README.md", "docs/dev/contribute.md" });
+            try template_repo.add(io, allocator, &.{ "README.md", "docs/dev/contribute.md", "model.bin" });
             _ = try template_repo.commit(io, allocator, .{ .message = "let there be light", .timestamp = now - 61 * std.time.s_per_day });
 
             // tag every commit in creation order, three versions at a time

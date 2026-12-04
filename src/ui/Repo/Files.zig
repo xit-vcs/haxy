@@ -31,6 +31,10 @@ const max_markdown_lines = 2000;
 // so selecting a preloaded file shows its contents without a reload.
 const max_preloaded_bytes = 256 * 1024;
 
+// a file larger than this is one the server lets the hf client download in
+// parallel pieces, which is what makes that client worth its setup
+pub const large_file_size = 64 * 1024 * 1024;
+
 // minimum preload budget charged per preloaded file, so directories full of
 // small binary files (which emit 0 lines) still stop preloading promptly.
 const min_preload_file_cost = 4096;
@@ -62,6 +66,8 @@ pub const Entry = struct {
     // whether this file's content was read; unloaded files load via their
     // "a:" link.
     loaded: bool = false,
+    // whether the file is larger than large_file_size
+    is_large: bool = false,
     // whether the window shows each line's commit, which only the route's
     // selected file can. its commits and their labels are parallel to `lines`.
     line_history: bool = false,
@@ -384,17 +390,17 @@ fn fileEntry(
     var entry: Entry = .{ .name = try aa.dupe(u8, name), .is_dir = false };
     const is_selected = if (selected_file) |sf| std.mem.eql(u8, sf, name) else false;
     const force_load = is_selected or isReadme(name);
-    // the README always loads because it's the default selection.
-    if (!force_load and preloaded_bytes.* >= max_preloaded_bytes) return entry;
-
-    // avoid reading unselected files larger than the remaining preload budget.
     const is_gitlink = if (mode) |m| m.content.object_type == .gitlink else false;
-    if (!force_load and !is_gitlink) {
+    if (!is_gitlink) {
         const oid_hex = std.fmt.bytesToHex(oid, .lower);
         var reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, gpa, &oid_hex) catch return entry;
         defer reader.deinit();
-        if (reader.header().size > max_preloaded_bytes - preloaded_bytes.*) return entry;
+        entry.is_large = reader.header().size > large_file_size;
+        // avoid reading unselected files larger than the remaining preload budget.
+        if (!force_load and reader.header().size > max_preloaded_bytes -| preloaded_bytes.*) return entry;
     }
+    // the README always loads because it's the default selection.
+    if (!force_load and preloaded_bytes.* >= max_preloaded_bytes) return entry;
 
     const file_path = try childDir(aa, dir, name);
     // the url's `line` is 1-based (0 = unset); the window index is 0-based.
@@ -863,6 +869,25 @@ pub const View = struct {
                 // the download leads the links, so it stays put as they come and go
                 if (try self.data.handle.location.rawUrl(self.session.page_arena, self.data.ref_or_oid, self.data.ref_or_oid_value, path)) |url| {
                     _ = try addNavButton(allocator, nav_box, "download file", try self.session.page_arena.allocator().print(ui.raw_link_prefix ++ "{s}", .{url}));
+                    // the hf client reads public repos, and names a commit but not the tree a patch revision shows
+                    if (entry.is_large and self.data.handle.read_access == .public and self.data.ref_or_oid != .object) if (self.session.data.git_http_url) |web_url| {
+                        const aa = self.session.page_arena.allocator();
+                        const repo = try aa.dupe(u8, self.data.handle.location.repo);
+                        std.mem.replaceScalar(u8, repo, ':', '/');
+                        // a path or a ref can hold anything, so the shell gets each one quoted
+                        const command = try aa.print("HF_ENDPOINT={s} hf download {s} '{s}' --revision '{s}' --local-dir .", .{
+                            web_url,
+                            repo,
+                            try std.mem.replaceOwned(u8, aa, path, "'", "'\\''"),
+                            try std.mem.replaceOwned(u8, aa, std.Uri.percentDecodeInPlace(try aa.dupe(u8, self.data.ref_or_oid_value)), "'", "'\\''"),
+                        });
+                        var hf = try ui.widget.CopyableText.init(allocator, self.session, &.{.{ .text = command, .label = " download file with hf " }}, 0);
+                        errdefer hf.deinit(allocator);
+                        // a fixed width, like the buttons, so the row scrolls sideways when it is short
+                        // of room. the command is longer and scrolls inside its box.
+                        const size: layout.MaybeSize = .{ .width = 50, .height = row_height };
+                        try nav_box.children.put(allocator, hf.getFocus().id, .{ .widget = .{ .copyable_text = hf }, .rect = null, .min_size = size, .max_size = size });
+                    };
                 }
                 // the window links sit above the scroll, so they stay put
                 // while the content scrolls.
@@ -1026,6 +1051,11 @@ pub const View = struct {
         if (self.back_id) |id| {
             if (inp.activated(root_focus, id, key)) return self.focusList(root_focus);
         }
+        // the hf command opens for copying, by enter or a click
+        for (self.navBox().children.values()) |*child| if (child.widget == .copyable_text) {
+            const hf = &child.widget.copyable_text;
+            if (inp.activated(root_focus, hf.textInput().getFocus().id, key)) return hf.input(allocator, key, root_focus);
+        };
         const sc = self.detailScroll();
         const on_content = self.focusOnContent(root_focus);
         if (on_content) if (self.markdownView()) |view| try view.input(allocator, key, root_focus);
