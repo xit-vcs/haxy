@@ -1549,7 +1549,7 @@ fn sendAttachment(
     var object_reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, allocator, blob_oid) catch return respondAttachmentNotFound(request);
     defer object_reader.deinit();
     if (object_reader.header().kind != .blob) return respondAttachmentNotFound(request);
-    try respondBlob(request, allocator, &object_reader, record.name, record.blob_oid, null);
+    try respondBlob(request, allocator, &object_reader, record.name, record.blob_oid, null, null);
 }
 
 // the offset a resumed download asks for. other ranges get the whole blob.
@@ -1569,6 +1569,8 @@ fn respondBlob(
     name: []const u8,
     blob_oid: []const u8,
     repo_commit: ?[]const u8,
+    // a hub file that downloads over xet names its id and where to get a token
+    xet: ?struct { hash: []const u8, refresh_route: []const u8 },
 ) !void {
     const total_size = object_reader.header().size;
     var etag_buf: [66]u8 = undefined;
@@ -1594,6 +1596,8 @@ fn respondBlob(
 
     var content_range_buf: [72]u8 = undefined;
     const headers = [_]std.http.Header{
+        .{ .name = "x-xet-hash", .value = if (xet) |x| x.hash else "" },
+        .{ .name = "x-xet-refresh-route", .value = if (xet) |x| x.refresh_route else "" },
         // hub clients pin a download to the commit it came from
         .{ .name = "x-repo-commit", .value = repo_commit orelse "" },
         .{ .name = "content-type", .value = content_type orelse "application/octet-stream" },
@@ -1609,13 +1613,14 @@ fn respondBlob(
         },
     };
     const body_len = total_size - (start orelse 0);
+    const first_header: usize = if (xet != null) 0 else if (repo_commit != null) 2 else 3;
 
     var send_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&send_buf, .{
         .content_length = body_len,
         .respond_options = .{
             .status = if (start == null) .ok else .partial_content,
-            .extra_headers = headers[@intFromBool(repo_commit == null)..if (start == null) headers.len - 1 else headers.len],
+            .extra_headers = headers[first_header..if (start == null) headers.len - 1 else headers.len],
         },
     });
     if (body.isEliding()) {
@@ -1698,7 +1703,7 @@ fn sendRaw(
     defer object_reader.deinit();
     // a submodule's commit isn't a blob
     if (object_reader.header().kind != .blob) return respondFileNotFound(request);
-    try respondBlob(request, allocator, &object_reader, name, &blob_oid, null);
+    try respondBlob(request, allocator, &object_reader, name, &blob_oid, null, null);
 }
 
 fn respondFileNotFound(request: *std.http.Server.Request) !void {
@@ -1708,10 +1713,10 @@ fn respondFileNotFound(request: *std.http.Server.Request) !void {
     });
 }
 
-// what a hugging face hub client asks for: a repo's info, a dir's listing, or
-// a file's bytes
+// what a hugging face hub client asks for: a repo's info, a dir's listing, a
+// file's bytes, or a large file's parts over xet
 const HubRequest = struct {
-    kind: enum { info, tree, resolve },
+    kind: enum { info, tree, resolve, xet_token, xet },
     owner: []const u8,
     name: []const u8,
     // url-encoded. hub clients ask for "main" when given none.
@@ -1738,12 +1743,16 @@ fn hubRequest(uri: std.Uri) ?HubRequest {
     evt.Repo.validateName(name) catch return null;
 
     const action = segments.next() orelse return if (api) .{ .kind = .info, .owner = owner, .name = name } else null;
+    // the repo's url and "/xet" is the cas url a xet client is given
+    if (!api and std.mem.eql(u8, action, "xet")) return .{ .kind = .xet, .owner = owner, .name = name, .path = segments.rest() };
     const kind: @FieldType(HubRequest, "kind") = if (!api and std.mem.eql(u8, action, "resolve"))
         .resolve
     else if (api and std.mem.eql(u8, action, "tree"))
         .tree
     else if (api and std.mem.eql(u8, action, "revision"))
         .info
+    else if (api and std.mem.eql(u8, action, "xet-read-token"))
+        .xet_token
     else
         return null;
     const rev = segments.next() orelse return null;
@@ -1774,7 +1783,7 @@ fn serveHub(
     var any_repo = try rp.AnyRepo(.xit, .{}).open(io, allocator, request_repo.source.localInitOpts());
     defer any_repo.deinit(io, allocator);
     switch (any_repo) {
-        inline else => |*repo| try sendHub(repo.self_repo_opts, io, request, allocator, repo, hub),
+        inline else => |*repo| try sendHub(repo.self_repo_opts, io, request, allocator, repo, hub, host.server.web_url),
     }
 }
 
@@ -1785,10 +1794,23 @@ fn sendHub(
     allocator: std.mem.Allocator,
     repo: *rp.Repo(.xit, repo_opts),
     hub: HubRequest,
+    web_url: []const u8,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
+    // an empty repo has no moment, and so nothing a request could name
+    var moment = repo.core.latestMoment() catch return respondHubNotFound(request, "RevisionNotFound");
+    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+
+    if (hub.kind == .xet) return sendXet(repo_opts, state, io, request, aa, hub, web_url);
+    // repos are public, so the token is never checked and need not expire
+    if (hub.kind == .xet_token) return request.respond("", .{ .extra_headers = &.{
+        .{ .name = "x-xet-cas-url", .value = try aa.print("{s}/{s}/{s}/xet", .{ web_url, hub.owner, hub.name }) },
+        .{ .name = "x-xet-access-token", .value = "public" },
+        .{ .name = "x-xet-token-expiration", .value = "4102444800" },
+    } });
+
     const Resolved = ui.ResolvedRefOrOid(.xit, repo_opts);
     const resolved = blk: {
         if (try Resolved.init(repo, io, aa, .branch, hub.rev)) |branch| break :blk branch;
@@ -1797,9 +1819,6 @@ fn sendHub(
         break :blk (try Resolved.init(repo, io, aa, .tag, hub.rev)) orelse try Resolved.init(repo, io, aa, .object, hub.rev);
     } orelse return respondHubNotFound(request, "RevisionNotFound");
 
-    // an oid isn't looked up until here, and an empty repo has no moment to look in
-    var moment = repo.core.latestMoment() catch return respondHubNotFound(request, "RevisionNotFound");
-    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
     // the hub wants the commit an annotated tag points at
     var commit_oid = resolved.oid;
     while (true) {
@@ -1841,7 +1860,124 @@ fn sendHub(
     defer object_reader.deinit();
     // a submodule's commit isn't a blob
     if (object_reader.header().kind != .blob) return respondHubNotFound(request, "EntryNotFound");
-    try respondBlob(request, allocator, &object_reader, file_name, &blob_oid, &commit_oid);
+    const file_id = blob_oid ++ @as([64 - blob_oid.len]u8, @splat('0'));
+    const refresh_route = try aa.print("{s}/api/models/{s}/{s}/xet-read-token/{s}", .{ web_url, hub.owner, hub.name, commit_oid });
+    // the files tab shows the hf command for the same files
+    try respondBlob(request, allocator, &object_reader, file_name, &blob_oid, &commit_oid, if (object_reader.header().size > ui.Repo.Files.large_file_size)
+        .{ .hash = &file_id, .refresh_route = refresh_route }
+    else
+        null);
+}
+
+// xet clients download a file as terms, each one fetched in a ranged request
+// from a "xorb" that holds the term's chunks. a blob is cut into chunks as it
+// is read: 128 KiB each, the largest the client takes, and 64 to a term. the
+// client reports progress a term at a time, so an 8 MiB term keeps a slow
+// download from looking stuck. the client checks no hash, so a file id is
+// the blob's oid padded to 64 chars.
+const xet_chunk_size = 128 * 1024;
+const xet_term_chunks = 64;
+const xet_term_size = xet_term_chunks * xet_chunk_size;
+// a chunk is sent uncompressed after an 8-byte header
+const xet_chunk_stride = 8 + xet_chunk_size;
+
+fn sendXet(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    state: rp.Repo(.xit, repo_opts).State(.read_only),
+    io: std.Io,
+    request: *std.http.Server.Request,
+    aa: std.mem.Allocator,
+    hub: HubRequest,
+    web_url: []const u8,
+) !void {
+    const hex_len = comptime hash.hexLen(repo_opts.hash);
+
+    // a client always asks for a range. a reconstruction without one, or without its end, runs to the end of the file.
+    const range = getHeader(request, "range") orelse "bytes=0-";
+    const first_text, const last_text = std.mem.cut(u8, std.mem.cutPrefix(u8, range, "bytes=") orelse "", "-") orelse
+        return request.respond("bad range", .{ .status = .range_not_satisfiable });
+    const first = std.fmt.parseInt(u64, first_text, 10) catch return request.respond("bad range", .{ .status = .range_not_satisfiable });
+    const last = if (last_text.len == 0) std.math.maxInt(u64) else std.fmt.parseInt(u64, last_text, 10) catch return request.respond("bad range", .{ .status = .range_not_satisfiable });
+    if (first > last) return request.respond("bad range", .{ .status = .range_not_satisfiable });
+
+    if (std.mem.cutPrefix(u8, hub.path, "v1/reconstructions/")) |file_id| {
+        if (file_id.len != 64 or !std.mem.allEqual(u8, file_id[hex_len..], '0')) return respondHubNotFound(request, "EntryNotFound");
+        const oid = file_id[0..hex_len];
+        var object_reader = obj.ObjectReader(.xit, repo_opts).init(state, io, aa, oid) catch return respondHubNotFound(request, "EntryNotFound");
+        defer object_reader.deinit();
+        const size = object_reader.header().size;
+        // only a blob large enough to be offered over xet, which no attachment is
+        if (object_reader.header().kind != .blob or size <= ui.Repo.Files.large_file_size) return respondHubNotFound(request, "EntryNotFound");
+        if (first >= size) return request.respond("bad range", .{ .status = .range_not_satisfiable });
+
+        const Range = struct { start: u64, end: u64 };
+        var terms: std.ArrayList(struct { hash: []const u8, unpacked_length: u64, range: Range }) = .empty;
+        var fetch_info: std.json.ArrayHashMap([1]struct { range: Range, url: []const u8, url_range: Range }) = .{};
+        // the chunks the range touches, listed one term at a time
+        const first_chunk = first / xet_chunk_size;
+        const end_chunk = @min(last, size - 1) / xet_chunk_size + 1;
+        var chunk = first_chunk;
+        while (chunk < end_chunk) {
+            const term = chunk / xet_term_chunks;
+            const term_end = @min(end_chunk, (term + 1) * xet_term_chunks);
+            const chunks: Range = .{ .start = chunk - term * xet_term_chunks, .end = term_end - term * xet_term_chunks };
+            const unpacked_length = @min(term_end * xet_chunk_size, size) - chunk * xet_chunk_size;
+            const url_start = chunks.start * xet_chunk_stride;
+            const url_end = url_start + 8 * (chunks.end - chunks.start) + unpacked_length - 1;
+            // the client caches chunks by their xorb's hash, so every term of every
+            // blob needs its own: the file id with the term's index as its last digits
+            const xorb_hash = try aa.print("{s}{x:0>8}", .{ file_id[0..56], term });
+            try terms.append(aa, .{ .hash = xorb_hash, .unpacked_length = unpacked_length, .range = chunks });
+            try fetch_info.map.put(aa, xorb_hash, .{.{
+                .range = chunks,
+                .url = try aa.print("{s}/{s}/{s}/xet/xorb/{s}/{d}", .{ web_url, hub.owner, hub.name, oid, term }),
+                .url_range = .{ .start = url_start, .end = url_end },
+            }});
+            chunk = term_end;
+        }
+        const body = try std.json.Stringify.valueAlloc(aa, .{
+            .offset_into_first_range = first - first_chunk * xet_chunk_size,
+            .terms = terms.items,
+            .fetch_info = fetch_info,
+        }, .{});
+        return request.respond(body, .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+    }
+
+    const oid, const term_text = std.mem.cut(u8, std.mem.cutPrefix(u8, hub.path, "xorb/") orelse "", "/") orelse return respondHubNotFound(request, "EntryNotFound");
+    const term = std.fmt.parseInt(u32, term_text, 10) catch return respondHubNotFound(request, "EntryNotFound");
+    if (oid.len != hex_len) return respondHubNotFound(request, "EntryNotFound");
+    var object_reader = obj.ObjectReader(.xit, repo_opts).init(state, io, aa, oid[0..hex_len]) catch return respondHubNotFound(request, "EntryNotFound");
+    defer object_reader.deinit();
+    const size = object_reader.header().size;
+    if (object_reader.header().kind != .blob or size <= ui.Repo.Files.large_file_size) return respondHubNotFound(request, "EntryNotFound");
+    const term_start = @as(u64, term) * xet_term_size;
+    if (term_start >= size) return respondHubNotFound(request, "EntryNotFound");
+    const term_len = @min(size - term_start, xet_term_size);
+    const xorb_len = term_len + 8 * ((term_len + xet_chunk_size - 1) / xet_chunk_size);
+    // only the whole chunks a reconstruction hands out are served
+    if (first % xet_chunk_stride != 0 or last >= xorb_len or last + 1 != @min((last / xet_chunk_stride + 1) * xet_chunk_stride, xorb_len))
+        return request.respond("bad range", .{ .status = .range_not_satisfiable });
+
+    var content_range_buf: [72]u8 = undefined;
+    var send_buf: [64 * 1024]u8 = undefined;
+    var body = try request.respondStreaming(&send_buf, .{
+        .content_length = last + 1 - first,
+        .respond_options = .{ .status = .partial_content, .extra_headers = &.{
+            .{ .name = "content-range", .value = try std.fmt.bufPrint(&content_range_buf, "bytes {d}-{d}/{d}", .{ first, last, xorb_len }) },
+        } },
+    });
+    try object_reader.seekTo(term_start + first / xet_chunk_stride * xet_chunk_size);
+    var chunk = first / xet_chunk_stride;
+    while (chunk <= last / xet_chunk_stride) : (chunk += 1) {
+        const len: u24 = @intCast(@min(xet_chunk_size, term_len - chunk * xet_chunk_size));
+        // a version byte, the compressed length, no compression, the length
+        var header: [8]u8 = @splat(0);
+        std.mem.writeInt(u24, header[1..4], len, .little);
+        std.mem.writeInt(u24, header[5..8], len, .little);
+        try body.writer.writeAll(&header);
+        try object_reader.interface.streamExact64(&body.writer, len);
+    }
+    try body.end();
 }
 
 // write a dir's entries, and with `recursive` everything below them, as the
