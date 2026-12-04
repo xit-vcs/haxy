@@ -282,6 +282,9 @@ fn handleRequest(
         return;
     }
 
+    // hugging face hub clients name a repo owner/name, which no page url does
+    if (host == .server) if (hubRequest(uri)) |hub| return serveHub(io, request, allocator, hub, host);
+
     // raw files and attachments serve bytes rather than a page, so they are
     // matched before the routable pages
     if (ui.RoutablePage.fromRawUrl(path, host == .local)) |raw| return serveRaw(io, request, allocator, raw, host);
@@ -615,11 +618,11 @@ fn authorizeWrite(
 }
 
 // whether the request may read the repo `repo_base` names. local mode always
-// may.
+// may. without a request, whether anyone may.
 fn mayRead(
     io: std.Io,
     allocator: std.mem.Allocator,
-    request: *std.http.Server.Request,
+    request: ?*std.http.Server.Request,
     host: Host,
     repo_base: []const u8,
 ) !bool {
@@ -635,7 +638,7 @@ fn mayRead(
     defer arena.deinit();
     const moment = try evt.currentMoment(evt.admin_repo_opts, &admin_repo);
     const user_id = blk: {
-        const id = requestUserId(request, server.session_store) orelse break :blk null;
+        const id = requestUserId(request orelse break :blk null, server.session_store) orelse break :blk null;
         break :blk if (try ui.activeUser(moment, &arena, id) != null) id else null;
     };
     const owner_repo = evt.parseOwnerRepoPath(identity) orelse return false;
@@ -1546,7 +1549,7 @@ fn sendAttachment(
     var object_reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, allocator, blob_oid) catch return respondAttachmentNotFound(request);
     defer object_reader.deinit();
     if (object_reader.header().kind != .blob) return respondAttachmentNotFound(request);
-    try respondBlob(request, allocator, &object_reader, record.name, record.blob_oid);
+    try respondBlob(request, allocator, &object_reader, record.name, record.blob_oid, null);
 }
 
 // the offset a resumed download asks for. other ranges get the whole blob.
@@ -1565,6 +1568,7 @@ fn respondBlob(
     object_reader: anytype,
     name: []const u8,
     blob_oid: []const u8,
+    repo_commit: ?[]const u8,
 ) !void {
     const total_size = object_reader.header().size;
     var etag_buf: [66]u8 = undefined;
@@ -1590,6 +1594,8 @@ fn respondBlob(
 
     var content_range_buf: [72]u8 = undefined;
     const headers = [_]std.http.Header{
+        // hub clients pin a download to the commit it came from
+        .{ .name = "x-repo-commit", .value = repo_commit orelse "" },
         .{ .name = "content-type", .value = content_type orelse "application/octet-stream" },
         .{ .name = "content-disposition", .value = disposition },
         // served bytes are never sniffed into a type that could run as
@@ -1609,7 +1615,7 @@ fn respondBlob(
         .content_length = body_len,
         .respond_options = .{
             .status = if (start == null) .ok else .partial_content,
-            .extra_headers = headers[0..if (start == null) headers.len - 1 else headers.len],
+            .extra_headers = headers[@intFromBool(repo_commit == null)..if (start == null) headers.len - 1 else headers.len],
         },
     });
     if (body.isEliding()) {
@@ -1692,13 +1698,192 @@ fn sendRaw(
     defer object_reader.deinit();
     // a submodule's commit isn't a blob
     if (object_reader.header().kind != .blob) return respondFileNotFound(request);
-    try respondBlob(request, allocator, &object_reader, name, &blob_oid);
+    try respondBlob(request, allocator, &object_reader, name, &blob_oid, null);
 }
 
 fn respondFileNotFound(request: *std.http.Server.Request) !void {
     try request.respond("file not found", .{
         .status = .not_found,
         .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }},
+    });
+}
+
+// what a hugging face hub client asks for: a repo's info, a dir's listing, or
+// a file's bytes
+const HubRequest = struct {
+    kind: enum { info, tree, resolve },
+    owner: []const u8,
+    name: []const u8,
+    // url-encoded. hub clients ask for "main" when given none.
+    rev: []const u8 = "main",
+    // url-encoded
+    path: []const u8 = "",
+    recursive: bool = false,
+};
+
+// only the hub's default type of repo, a model, is served. its api urls name
+// the type and its file urls leave it out.
+fn hubRequest(uri: std.Uri) ?HubRequest {
+    const path = uri.path.percent_encoded;
+    if (path.len < 2 or path[0] != '/') return null;
+    var segments = std.mem.splitScalar(u8, path[1..], '/');
+    const api = std.mem.eql(u8, segments.peek() orelse return null, "api");
+    if (api) {
+        _ = segments.next();
+        if (!std.mem.eql(u8, segments.next() orelse return null, "models")) return null;
+    }
+    const owner = segments.next() orelse return null;
+    const name = segments.next() orelse return null;
+    evt.User.validateName(owner) catch return null;
+    evt.Repo.validateName(name) catch return null;
+
+    const action = segments.next() orelse return if (api) .{ .kind = .info, .owner = owner, .name = name } else null;
+    const kind: @FieldType(HubRequest, "kind") = if (!api and std.mem.eql(u8, action, "resolve"))
+        .resolve
+    else if (api and std.mem.eql(u8, action, "tree"))
+        .tree
+    else if (api and std.mem.eql(u8, action, "revision"))
+        .info
+    else
+        return null;
+    const rev = segments.next() orelse return null;
+    if (kind == .info and segments.peek() != null) return null;
+
+    var params = std.mem.splitScalar(u8, if (uri.query) |query| query.percent_encoded else "", '&');
+    const recursive = while (params.next()) |param| {
+        if (std.ascii.eqlIgnoreCase(param, "recursive=true")) break true;
+    } else false;
+    return .{ .kind = kind, .owner = owner, .name = name, .rev = rev, .path = segments.rest(), .recursive = recursive };
+}
+
+// only public repos are served, whoever asks. a private one answers as a
+// missing one, so its name stays hidden.
+fn serveHub(
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    hub: HubRequest,
+    host: Host,
+) !void {
+    const base = try allocator.print("/{s}:{s}", .{ hub.owner, hub.name });
+    defer allocator.free(base);
+    if (!try mayRead(io, allocator, null, host, base)) return respondHubNotFound(request, "RepoNotFound");
+    const request_repo = (try requestRepoSource(io, allocator, host, base)) orelse return respondHubNotFound(request, "RepoNotFound");
+    defer request_repo.deinit(allocator);
+    // a server's repos are all xit repos
+    var any_repo = try rp.AnyRepo(.xit, .{}).open(io, allocator, request_repo.source.localInitOpts());
+    defer any_repo.deinit(io, allocator);
+    switch (any_repo) {
+        inline else => |*repo| try sendHub(repo.self_repo_opts, io, request, allocator, repo, hub),
+    }
+}
+
+fn sendHub(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    repo: *rp.Repo(.xit, repo_opts),
+    hub: HubRequest,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Resolved = ui.ResolvedRefOrOid(.xit, repo_opts);
+    const resolved = blk: {
+        if (try Resolved.init(repo, io, aa, .branch, hub.rev)) |branch| break :blk branch;
+        // a repo without a main branch answers with the one its HEAD names
+        if (std.mem.eql(u8, hub.rev, "main")) break :blk try Resolved.init(repo, io, aa, null, "");
+        break :blk (try Resolved.init(repo, io, aa, .tag, hub.rev)) orelse try Resolved.init(repo, io, aa, .object, hub.rev);
+    } orelse return respondHubNotFound(request, "RevisionNotFound");
+
+    // an oid isn't looked up until here, and an empty repo has no moment to look in
+    var moment = repo.core.latestMoment() catch return respondHubNotFound(request, "RevisionNotFound");
+    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+    // the hub wants the commit an annotated tag points at
+    var commit_oid = resolved.oid;
+    while (true) {
+        var object = obj.Object(.xit, repo_opts).init(state, io, allocator, &commit_oid) catch return respondHubNotFound(request, "RevisionNotFound");
+        defer object.deinit();
+        switch (object.content) {
+            .commit => break,
+            .tag => |tag| commit_oid = tag.target,
+            else => return respondHubNotFound(request, "RevisionNotFound"),
+        }
+    }
+
+    if (hub.kind == .info) {
+        const body = try aa.print("{{\"id\":\"{s}/{s}\",\"sha\":\"{s}\",\"private\":false}}", .{ hub.owner, hub.name, commit_oid });
+        return request.respond(body, .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+    }
+
+    // a dir may be named with a slash after it, which its entries' paths must not repeat
+    const path = std.mem.trim(u8, std.Uri.percentDecodeInPlace(try aa.dupe(u8, hub.path)), "/");
+    var tree_dir = tr.TreeDir(.xit, repo_opts).init(state, io, allocator, &commit_oid, path) catch return respondHubNotFound(request, "EntryNotFound");
+    defer tree_dir.deinit();
+
+    if (hub.kind == .tree) {
+        if (tree_dir.file_name != null) return respondHubNotFound(request, "EntryNotFound");
+        var send_buf: [64 * 1024]u8 = undefined;
+        var body = try request.respondStreaming(&send_buf, .{
+            .respond_options = .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
+        });
+        var json: std.json.Stringify = .{ .writer = &body.writer };
+        try json.beginArray();
+        try writeHubEntries(repo_opts, state, io, allocator, &json, tree_dir.entries, path, hub.recursive);
+        try json.endArray();
+        return body.end();
+    }
+
+    const file_name = tree_dir.file_name orelse return respondHubNotFound(request, "EntryNotFound");
+    const blob_oid = std.fmt.bytesToHex((tree_dir.entries.get(file_name) orelse unreachable).oid, .lower);
+    var object_reader = obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &blob_oid) catch return respondHubNotFound(request, "EntryNotFound");
+    defer object_reader.deinit();
+    // a submodule's commit isn't a blob
+    if (object_reader.header().kind != .blob) return respondHubNotFound(request, "EntryNotFound");
+    try respondBlob(request, allocator, &object_reader, file_name, &blob_oid, &commit_oid);
+}
+
+// write a dir's entries, and with `recursive` everything below them, as the
+// hub lists them
+fn writeHubEntries(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    state: rp.Repo(.xit, repo_opts).State(.read_only),
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    json: *std.json.Stringify,
+    entries: std.array_hash_map.String(tr.TreeEntry(repo_opts.hash)),
+    dir: []const u8,
+    recursive: bool,
+) !void {
+    for (entries.keys(), entries.values()) |name, entry| {
+        // a submodule's commit isn't in this repo
+        if (entry.mode.content.object_type == .gitlink) continue;
+        const path = try allocator.print("{s}{s}{s}", .{ dir, if (dir.len == 0) "" else "/", name });
+        defer allocator.free(path);
+        const oid = std.fmt.bytesToHex(entry.oid, .lower);
+        if (entry.isTree()) {
+            try json.write(.{ .type = "directory", .oid = oid, .size = 0, .path = path });
+            if (!recursive) continue;
+            var tree_dir = try tr.TreeDir(.xit, repo_opts).init(state, io, allocator, &oid, "");
+            defer tree_dir.deinit();
+            try writeHubEntries(repo_opts, state, io, allocator, json, tree_dir.entries, path, recursive);
+        } else {
+            var object_reader = try obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &oid);
+            defer object_reader.deinit();
+            try json.write(.{ .type = "file", .oid = oid, .size = object_reader.header().size, .path = path });
+        }
+    }
+}
+
+// hub clients read the error's kind from this header
+fn respondHubNotFound(request: *std.http.Server.Request, code: []const u8) !void {
+    try request.respond(code, .{
+        .status = .not_found,
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/plain" },
+            .{ .name = "x-error-code", .value = code },
+        },
     });
 }
 
