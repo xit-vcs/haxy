@@ -7,6 +7,7 @@ const hash = xit.hash;
 const evt = @import("./event.zig");
 const serve_common = @import("./serve_common.zig");
 const serve_http = @import("./serve_http.zig");
+const popularity = @import("./popularity.zig");
 const ui = @import("./ui.zig");
 const fork = @import("./fork.zig");
 const pch = @import("./patch.zig");
@@ -157,7 +158,7 @@ pub fn handleConnection(
             .local => {},
         }
 
-        handleRequest(io, &request, allocator, host, err) catch |request_err| {
+        handleRequest(io, &request, allocator, host, stream.socket.address, err) catch |request_err| {
             serve_common.logError(io, err, "web ui request failed: {s}\n", .{@errorName(request_err)});
             // best-effort 500. if handleRequest already started writing a
             // response before throwing, this respond may fail too, but at
@@ -175,6 +176,8 @@ fn handleRequest(
     request: *std.http.Server.Request,
     allocator: std.mem.Allocator,
     host: Host,
+    // the connection's peer
+    peer: std.Io.net.IpAddress,
     error_writer: *std.Io.Writer,
 ) !void {
     const method = request.head.method;
@@ -283,7 +286,7 @@ fn handleRequest(
     }
 
     // hugging face hub clients name a repo owner/name, which no page url does
-    if (host == .server) if (hubRequest(uri)) |hub| return serveHub(io, request, allocator, hub, host);
+    if (host == .server) if (hubRequest(uri)) |hub| return serveHub(io, request, allocator, hub, host, peer);
 
     // raw files and attachments serve bytes rather than a page, so they are
     // matched before the routable pages
@@ -1773,12 +1776,17 @@ fn serveHub(
     allocator: std.mem.Allocator,
     hub: HubRequest,
     host: Host,
+    peer: std.Io.net.IpAddress,
 ) !void {
     const base = try allocator.print("/{s}:{s}", .{ hub.owner, hub.name });
     defer allocator.free(base);
     if (!try mayRead(io, allocator, null, host, base)) return respondHubNotFound(request, "RepoNotFound");
     const request_repo = (try requestRepoSource(io, allocator, host, base)) orelse return respondHubNotFound(request, "RepoNotFound");
     defer request_repo.deinit(allocator);
+    // a client downloading the whole repo lists every file first, which counts as a fetch
+    if (hub.kind == .tree and hub.recursive and hub.path.len == 0) if (evt.parseRepoPath(host.server.users_path, request_repo.source.path)) |location| {
+        if (serve_http.clientAddress(peer, getHeader(request, "x-forwarded-for"))) |address| popularity.count(io, allocator, host.server.users_path, location, address);
+    };
     // a server's repos are all xit repos
     var any_repo = try rp.AnyRepo(.xit, .{}).open(io, allocator, request_repo.source.localInitOpts());
     defer any_repo.deinit(io, allocator);

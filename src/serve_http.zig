@@ -164,7 +164,7 @@ fn handleGitRequest(
 
 // the fetching client: the peer, or behind a reverse proxy on this machine,
 // the last address it forwarded
-fn clientAddress(peer: std.Io.net.IpAddress, forwarded_for: ?[]const u8) ?std.Io.net.IpAddress {
+pub fn clientAddress(peer: std.Io.net.IpAddress, forwarded_for: ?[]const u8) ?std.Io.net.IpAddress {
     const loopback = switch (peer) {
         .ip4 => |ip4| ip4.bytes[0] == 127,
         .ip6 => |ip6| std.mem.eql(u8, &ip6.bytes, &std.Io.net.Ip6Address.loopback(0).bytes),

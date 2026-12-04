@@ -2153,6 +2153,8 @@ pub const CopyableText = struct {
         copyable_text: ?[]const u8 = null,
         label: []const u8 = "",
         bottom_label: []const u8 = "",
+        // whether the text is cut off at the other choices' width instead of widening the widget
+        clipped: bool = false,
     };
 
     box: wgt.Box(Widget),
@@ -2198,11 +2200,20 @@ pub const CopyableText = struct {
 
     pub fn initClone(allocator: std.mem.Allocator, session: *ui.Session, handle: ui.RepoHandle) !?CopyableText {
         const aa = session.page_arena.allocator();
-        var choices: [2]Choice = undefined;
+        var choices: [3]Choice = undefined;
         var count: usize = 0;
-        var ssh_index: ?usize = null;
         switch (handle.location) {
             .repo => |identity| {
+                if (session.data.git_ssh_url) |ssh_url| {
+                    const url = try aa.print("{s}/{s}", .{ ssh_url, identity });
+                    choices[count] = .{
+                        .selector = "ssh",
+                        .text = url,
+                        .copyable_text = try aa.print("{s}git clone {s}", .{ session.data.git_ssh_prefix, url }),
+                        .label = " clone ",
+                    };
+                    count += 1;
+                }
                 const http_url = if (handle.read_access == .public) session.data.git_http_url else null;
                 if (http_url) |base| {
                     const url = try aa.print("{s}/{s}", .{ base, identity });
@@ -2213,15 +2224,16 @@ pub const CopyableText = struct {
                         .label = " clone ",
                     };
                     count += 1;
-                }
-                if (session.data.git_ssh_url) |ssh_url| {
-                    ssh_index = count;
-                    const url = try aa.print("{s}/{s}", .{ ssh_url, identity });
+                    // the hf client, which reads public repos, names one owner/name.
+                    // without a local dir it downloads into its own cache instead of a
+                    // directory named after the repo, which is what git clone makes
+                    const repo = try aa.dupe(u8, identity);
+                    std.mem.replaceScalar(u8, repo, ':', '/');
                     choices[count] = .{
-                        .selector = "ssh",
-                        .text = url,
-                        .copyable_text = try aa.print("{s}git clone {s}", .{ session.data.git_ssh_prefix, url }),
-                        .label = " clone ",
+                        .selector = "hf",
+                        .text = try aa.print("HF_ENDPOINT={s} hf download {s} --local-dir {s}", .{ base, repo, std.Io.Dir.path.basename(repo) }),
+                        .label = " download with hf ",
+                        .clipped = true,
                     };
                     count += 1;
                 }
@@ -2237,7 +2249,7 @@ pub const CopyableText = struct {
             },
         }
         if (count == 0) return null;
-        return @as(?CopyableText, try init(allocator, session, choices[0..count], ssh_index orelse 0));
+        return @as(?CopyableText, try init(allocator, session, choices[0..count], 0));
     }
 
     pub fn minWidth(self: *const CopyableText) usize {
@@ -2327,7 +2339,7 @@ pub const CopyableText = struct {
 
     fn maxWidth(choices: []const Choice) usize {
         var width: usize = 0;
-        for (choices) |choice| width = @max(width, choice.text.len, choice.label.len, choice.bottom_label.len);
+        for (choices) |choice| width = @max(width, if (choice.clipped) 0 else choice.text.len, choice.label.len, choice.bottom_label.len);
         return width;
     }
 
