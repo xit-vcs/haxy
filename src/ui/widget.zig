@@ -2239,16 +2239,6 @@ pub const CopyableText = struct {
                         .label = " clone ",
                     };
                     count += 1;
-                    if (handle.torrent) {
-                        choices[count] = .{
-                            .selector = "torrent",
-                            .text = try aa.print("{s}/{s}/torrent", .{ base, identity }),
-                            .label = " download with torrent ",
-                            .clipped = true,
-                            .download_link = try aa.print(ui.raw_link_prefix ++ "/{s}/torrent", .{identity}),
-                        };
-                        count += 1;
-                    }
                     // the hf client, which reads public repos, names one owner/name.
                     // without a local dir it downloads into its own cache instead of a
                     // directory named after the repo, which is what git clone makes
@@ -2261,6 +2251,16 @@ pub const CopyableText = struct {
                         .clipped = true,
                     };
                     count += 1;
+                    if (handle.torrent) {
+                        choices[count] = .{
+                            .selector = "torrent",
+                            .text = try aa.print("{s}/{s}/torrent", .{ base, identity }),
+                            .label = " download torrent ",
+                            .clipped = true,
+                            .download_link = try aa.print(ui.raw_link_prefix ++ "/{s}/torrent", .{identity}),
+                        };
+                        count += 1;
+                    }
                 }
             },
             .fork => |f| if (session.data.git_ssh_url) |ssh_url| {
