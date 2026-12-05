@@ -2,6 +2,7 @@ const std = @import("std");
 const evt = @import("../event.zig");
 const pch = @import("../patch.zig");
 const notify = @import("../notify.zig");
+const torrent = @import("../torrent.zig");
 const ui = @import("../ui.zig");
 const xit = @import("xit");
 const rp = xit.repo;
@@ -281,7 +282,7 @@ pub fn init(
         };
     }
 
-    const handle = ui.RepoHandle{
+    var handle = ui.RepoHandle{
         .location = .{ .repo = try arena.allocator().dupe(u8, repo_identity.identity) },
         .viewer = try ui.Viewer.init(session, arena, role),
         .read_access = repo.event.read_access,
@@ -316,6 +317,8 @@ pub fn init(
                     defer any_repo.deinit(io, gpa);
                     switch (any_repo) {
                         inline else => |*opened| {
+                            // before any tab copies the handle
+                            if (repo_kind == .xit and session.data.host_kind == .server) handle.torrent = try torrent.available(opened.self_repo_opts, opened, io);
                             // local mode: bring the event db up to date with the events branch
                             if (session.local != null) {
                                 try evt.consume(.local, .repo, repo_kind, opened.self_repo_opts, io, gpa, opened, evt.events_ref, &.{});

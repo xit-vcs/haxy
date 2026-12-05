@@ -1811,7 +1811,8 @@ fn sendMetainfo(
         });
         return false;
     };
-    const disposition = try aa.print("attachment; filename*=UTF-8''{s}.torrent", .{try ui.urlEncodeRef(aa, identity.name)});
+    // inline, so a browser may offer to open it in a torrent client
+    const disposition = try aa.print("inline; filename*=UTF-8''{s}.torrent", .{try ui.urlEncodeRef(aa, identity.name)});
     try request.respond(written, .{ .extra_headers = &.{
         .{ .name = "content-type", .value = "application/x-bittorrent" },
         .{ .name = "content-disposition", .value = disposition },

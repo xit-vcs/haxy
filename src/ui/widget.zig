@@ -2155,6 +2155,8 @@ pub const CopyableText = struct {
         bottom_label: []const u8 = "",
         // whether the text is cut off at the other choices' width instead of widening the widget
         clipped: bool = false,
+        // a raw link the download button right of the text follows
+        download_link: ?[]const u8 = null,
     };
 
     box: wgt.Box(Widget),
@@ -2178,29 +2180,42 @@ pub const CopyableText = struct {
             try box.children.put(allocator, selector_box.getFocus().id, .{ .widget = .{ .text_box = selector_box }, .rect = null, .min_size = .{ .width = choice.selector.len + 2, .height = 3 } });
         };
 
-        var text_input = try wgt.TextInput.init(allocator, .{
-            .border = .single_dashed,
-            .round_corners = true,
-            .top_label = .{ .text = choices[initial].label },
-            .bottom_label = .{ .text = choices[initial].bottom_label },
-            .read_only = true,
-            .render_content = session.is_terminal,
-            .visible_width = null,
-            .multiline = std.mem.indexOfScalar(u8, choices[initial].text, '\n') != null,
-            .wrap = false,
-        });
-        errdefer text_input.deinit(allocator);
-        text_input.getFocus().mode = .all;
-        try text_input.setContent(allocator, choices[initial].text);
-        box.getFocus().child_id = text_input.getFocus().id;
-        try box.children.put(allocator, text_input.getFocus().id, .{ .widget = .{ .text_input = text_input }, .rect = null, .min_size = null, .flex = .shrink });
+        {
+            var text_input = try wgt.TextInput.init(allocator, .{
+                .border = .single_dashed,
+                .round_corners = true,
+                .top_label = .{ .text = choices[initial].label },
+                .bottom_label = .{ .text = choices[initial].bottom_label },
+                .read_only = true,
+                .render_content = session.is_terminal,
+                .visible_width = null,
+                .multiline = std.mem.indexOfScalar(u8, choices[initial].text, '\n') != null,
+                .wrap = false,
+            });
+            errdefer text_input.deinit(allocator);
+            text_input.getFocus().mode = .all;
+            try text_input.setContent(allocator, choices[initial].text);
+            box.getFocus().child_id = text_input.getFocus().id;
+            try box.children.put(allocator, text_input.getFocus().id, .{ .widget = .{ .text_input = text_input }, .rect = null, .min_size = null, .flex = .shrink });
+        }
+
+        // the text input shrinks to make room, so the widget keeps its width
+        const has_download = for (choices) |choice| {
+            if (choice.download_link != null) break true;
+        } else false;
+        if (has_download) {
+            var download = try wgt.TextBox.init(allocator, "↓", .{ .border = .single, .round_corners = true, .wrap_kind = .none });
+            errdefer download.deinit(allocator);
+            download.getFocus().mode = .all;
+            try box.children.put(allocator, download.getFocus().id, .{ .widget = .{ .text_box = download }, .rect = null, .min_size = .{ .width = 3, .height = 3 } });
+        }
 
         return .{ .box = box, .session = session, .choices = owned_choices, .selected = initial };
     }
 
     pub fn initClone(allocator: std.mem.Allocator, session: *ui.Session, handle: ui.RepoHandle) !?CopyableText {
         const aa = session.page_arena.allocator();
-        var choices: [3]Choice = undefined;
+        var choices: [4]Choice = undefined;
         var count: usize = 0;
         switch (handle.location) {
             .repo => |identity| {
@@ -2224,6 +2239,16 @@ pub const CopyableText = struct {
                         .label = " clone ",
                     };
                     count += 1;
+                    if (handle.torrent) {
+                        choices[count] = .{
+                            .selector = "torrent",
+                            .text = try aa.print("{s}/{s}/torrent", .{ base, identity }),
+                            .label = " download with torrent ",
+                            .clipped = true,
+                            .download_link = try aa.print(ui.raw_link_prefix ++ "/{s}/torrent", .{identity}),
+                        };
+                        count += 1;
+                    }
                     // the hf client, which reads public repos, names one owner/name.
                     // without a local dir it downloads into its own cache instead of a
                     // directory named after the repo, which is what git clone makes
@@ -2286,6 +2311,11 @@ pub const CopyableText = struct {
                     .hidden;
             }
         }
+        if (self.downloadButton()) |child| {
+            const link = self.choices[self.selected].download_link;
+            child.hidden = link == null;
+            if (link) |raw_link| child.widget.text_box.getFocus().kind = .{ .custom = raw_link };
+        }
         self.textInput().cursor = 0;
         self.textInput().scroll_offset = 0;
         try self.box.build(allocator, constraint, root_focus);
@@ -2335,6 +2365,13 @@ pub const CopyableText = struct {
 
     fn selector(self: *CopyableText, index: usize) *wgt.TextBox {
         return &self.box.children.values()[index].widget.text_box;
+    }
+
+    // the child after the text input, there when any choice has a download
+    fn downloadButton(self: *CopyableText) ?*wgt.Box(Widget).Child {
+        const children = self.box.children.values();
+        const index = (if (self.choices.len > 1) self.choices.len else 0) + 1;
+        return if (index < children.len) &children[index] else null;
     }
 
     fn maxWidth(choices: []const Choice) usize {

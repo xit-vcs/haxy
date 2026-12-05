@@ -48,9 +48,12 @@ fn pieceCount(size: u64) u64 {
 // whether HEAD's tip has a torrent
 pub fn available(
     comptime repo_opts: rp.RepoOpts(.xit),
-    state: rp.Repo(.xit, repo_opts).State(.read_only),
+    repo: *rp.Repo(.xit, repo_opts),
     io: std.Io,
 ) !bool {
+    // an empty repo has no moment, and so no torrent
+    var moment = repo.core.latestMoment() catch return false;
+    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
     return try headVersion(repo_opts, state, io) != null;
 }
 

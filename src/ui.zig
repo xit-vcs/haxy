@@ -2305,6 +2305,8 @@ pub const RepoHandle = struct {
     viewer: ?Viewer = null,
     // only a public repo can be cloned over http
     read_access: evt.Repo.Access = .private,
+    // the default branch tip has a torrent
+    torrent: bool = false,
 
     pub fn dupe(self: RepoHandle, allocator: std.mem.Allocator) !RepoHandle {
         var copy = self;
