@@ -583,7 +583,12 @@ pub const RoutablePage = union(enum) {
         // the url a file's bytes are served from, null for a fork
         pub fn rawUrl(self: RepoLocation, arena: *std.heap.ArenaAllocator, ref_or_oid: RefOrOid, value: []const u8, path: []const u8) !?[]const u8 {
             return switch (self) {
-                .repo => |repo_identity| try arena.allocator().print("{s}/" ++ raw_seg ++ "/{s}:{s}/" ++ path_seg ++ "{s}", .{ try repoUrlPrefix(arena, repo_identity), @tagName(ref_or_oid), value, path }),
+                .repo => |repo_identity| blk: {
+                    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+                    try out.writer.print("{s}/" ++ raw_seg ++ "/{s}:{s}", .{ try repoUrlPrefix(arena, repo_identity), @tagName(ref_or_oid), value });
+                    try writePath(&out.writer, path);
+                    break :blk out.written();
+                },
                 .fork => null,
             };
         }
@@ -1209,7 +1214,7 @@ pub const RoutablePage = union(enum) {
                 if (f.patchrev_id.len != 0) try out.writer.print("/patchrev:{s}", .{f.patchrev_id.slice()});
                 if (f.find.len != 0) try out.writer.print("/" ++ find_seg ++ "{s}", .{f.find.slice()});
                 if (f.line != 0) try out.writer.print("/" ++ line_seg ++ "{d}", .{f.line});
-                if (f.path.len != 0) try out.writer.print("/" ++ path_seg ++ "{s}", .{f.path.slice()});
+                if (f.path.len != 0) try writePath(&out.writer, f.path.slice());
                 break :blk out.written();
             },
             .repo_commits => |c| blk: {
@@ -1222,7 +1227,7 @@ pub const RoutablePage = union(enum) {
                 if (c.from.len != 0) try out.writer.print("/" ++ from_seg ++ "{s}", .{c.from.slice()});
                 if (c.merge.len != 0) try out.writer.print("/" ++ merge_seg ++ "{s}", .{c.merge.slice()});
                 if (c.message) try out.writer.print("/" ++ message_seg, .{});
-                if (c.path.len != 0) try out.writer.print("/" ++ path_seg ++ "{s}", .{c.path.slice()});
+                if (c.path.len != 0) try writePath(&out.writer, c.path.slice());
                 break :blk out.written();
             },
             .repo_diff => |d| blk: {
@@ -1233,7 +1238,7 @@ pub const RoutablePage = union(enum) {
                 if (d.patchrev_id.len != 0) try out.writer.print("/patchrev:{s}", .{d.patchrev_id.slice()});
                 if (d.base_oid.len != 0) try out.writer.print("/" ++ base_seg ++ "{s}", .{d.base_oid.slice()});
                 if (d.start != 0) try out.writer.print("/" ++ start_seg ++ "{d}", .{d.start});
-                if (d.path.len != 0) try out.writer.print("/" ++ path_seg ++ "{s}", .{d.path.slice()});
+                if (d.path.len != 0) try writePath(&out.writer, d.path.slice());
                 break :blk out.written();
             },
             .repo_refs => |r| blk: {
@@ -1388,7 +1393,7 @@ pub const RoutablePage = union(enum) {
                 try out.writer.print("/{s}+{s}/diff", .{ d.fork.name.slice(), d.fork.id.slice() });
                 if (d.oid.len != 0) try out.writer.print("/object:{s}/" ++ base_seg ++ "{s}", .{ d.oid.slice(), d.base_oid.slice() });
                 if (d.start != 0) try out.writer.print("/" ++ start_seg ++ "{d}", .{d.start});
-                if (d.path.len != 0) try out.writer.print("/" ++ path_seg ++ "{s}", .{d.path.slice()});
+                if (d.path.len != 0) try writePath(&out.writer, d.path.slice());
                 break :blk out.written();
             },
             .fork_files => |f| blk: {
@@ -1397,7 +1402,7 @@ pub const RoutablePage = union(enum) {
                 if (f.oid.len != 0) try out.writer.print("/object:{s}", .{f.oid.slice()});
                 if (f.find.len != 0) try out.writer.print("/" ++ find_seg ++ "{s}", .{f.find.slice()});
                 if (f.line != 0) try out.writer.print("/" ++ line_seg ++ "{d}", .{f.line});
-                if (f.path.len != 0) try out.writer.print("/" ++ path_seg ++ "{s}", .{f.path.slice()});
+                if (f.path.len != 0) try writePath(&out.writer, f.path.slice());
                 break :blk out.written();
             },
             .fork_commits => |c| blk: {
@@ -1455,7 +1460,8 @@ pub const RoutablePage = union(enum) {
                 if (!params.only(&.{ .start, .object, .base })) return null;
                 const ref = params.ref() catch return null;
                 const oid = if (ref) |value| if (value.kind == .object) value.value else return null else "";
-                return forkDiffRoute(identity, id, oid, params.values.get(.base) orelse "", params.start() orelse return null, pathValue(segments.rest()) orelse return null);
+                const file = pathValue(segments.rest()) orelse return null;
+                return forkDiffRoute(identity, id, oid, params.values.get(.base) orelse "", params.start() orelse return null, file.slice());
             }
             if (std.mem.eql(u8, tab, files_seg)) {
                 params.scanPairs(&segments) catch return null;
@@ -1464,7 +1470,7 @@ pub const RoutablePage = union(enum) {
                 const ref = params.ref() catch return null;
                 const oid = if (ref) |value| if (value.kind == .object) value.value else return null else "";
                 const file_path = pathValue(segments.rest()) orelse return null;
-                var route = forkFilesRoute(identity, id, oid, file_path, line) orelse return null;
+                var route = forkFilesRoute(identity, id, oid, file_path.slice(), line) orelse return null;
                 if (params.values.get(.find)) |find| route.fork_files.find = Array(find_route_max_len).from(find) orelse return null;
                 return route;
             }
@@ -1540,7 +1546,7 @@ pub const RoutablePage = union(enum) {
         ref_or_oid: RefOrOid,
         // url-encoded, as routes hold it
         value: []const u8,
-        path: []const u8,
+        path: Array(repo_route_max_len),
     };
 
     // parse a raw file url, anchored on its leading segments since a path may
@@ -1652,13 +1658,21 @@ pub const RoutablePage = union(enum) {
         };
     }
 
-    // the dir a trailing "path:<dir>" names: the raw remainder ("" when
-    // absent, null when malformed)
-    fn pathValue(rest: []const u8) ?[]const u8 {
-        if (rest.len == 0) return "";
+    // the dir a trailing "path:<dir>" names: the percent-decoded remainder
+    // (empty when absent, null when malformed)
+    fn pathValue(rest: []const u8) ?Array(repo_route_max_len) {
+        if (rest.len == 0) return .{};
         if (!std.mem.startsWith(u8, rest, path_seg)) return null;
         const dir = rest[path_seg.len..];
-        return if (dir.len == 0) null else dir;
+        if (dir.len == 0) return null;
+        var encoded = Array(repo_route_max_len).from(dir) orelse return null;
+        return Array(repo_route_max_len).from(std.Uri.percentDecodeInPlace(encoded.bytes[0..encoded.len]));
+    }
+
+    // a trailing "/path:<dir>" segment, percent-encoded
+    fn writePath(writer: *std.Io.Writer, path: []const u8) !void {
+        try writer.writeAll("/" ++ path_seg);
+        try std.Uri.Component.formatPath(.{ .raw = path }, writer);
     }
 
     // a list route's tail: at most a "start:<n>" param, null on anything else
@@ -1951,7 +1965,8 @@ pub const RoutablePage = union(enum) {
             if (params.values.get(.patchrev)) |id| {
                 // a patch revision's tree has no line history
                 if (line_history or !params.only(&.{ .line, .patchrev })) return null;
-                return repoPatchRevFilesRoute(pair, id, pathValue(segments.rest()) orelse return null, params.line() orelse return null);
+                const file = pathValue(segments.rest()) orelse return null;
+                return repoPatchRevFilesRoute(pair, id, file.slice(), params.line() orelse return null);
             }
             if (!params.only(&.{ .line, .branch, .tag, .object, .find })) return null;
             const line = params.line() orelse return null;
@@ -1963,14 +1978,14 @@ pub const RoutablePage = union(enum) {
             // a find route's `path` names the selected result, so unlike a
             // directory path it doesn't need a ref beside it
             var route = if (ref) |r|
-                repoFilesRoute(pair, r.kind, r.value, dir, line) orelse return null
+                repoFilesRoute(pair, r.kind, r.value, dir.slice(), line) orelse return null
             else if (dir.len == 0 or find.len != 0)
                 repoFilesRoute(pair, null, "", "", line) orelse return null
             else
                 return null;
             if (find.len != 0) {
                 route.repo_files.find = Array(find_route_max_len).from(find) orelse return null;
-                route.repo_files.path = Array(repo_route_max_len).from(dir) orelse return null;
+                route.repo_files.path = dir;
             }
             route.repo_files.line_history = line_history;
             return route;
@@ -1997,10 +2012,10 @@ pub const RoutablePage = union(enum) {
                 repoCommitMessageRoute(pair, ref.kind, ref.value, base_oid) orelse return null
             else if (rest.len == 0)
                 repoCommitsRoute(pair, ref.kind, ref.value, base_oid) orelse return null
-            else if (search.len == 0 and base_oid.len == 0)
-                repoHistoryRoute(pair, ref.kind, ref.value, pathValue(rest) orelse return null) orelse return null
-            else
-                return null;
+            else if (search.len == 0 and base_oid.len == 0) blk: {
+                const file = pathValue(rest) orelse return null;
+                break :blk repoHistoryRoute(pair, ref.kind, ref.value, file.slice()) orelse return null;
+            } else return null;
             if (search.len != 0) route.repo_commits.search = Array(search_route_max_len).from(search) orelse return null;
             if (from.len != 0) route.repo_commits.from = Array(ref_route_max_len).from(from) orelse return null;
             return route;
@@ -2009,14 +2024,15 @@ pub const RoutablePage = union(enum) {
             params.scanPairs(&segments) catch return null;
             if (params.values.get(.patchrev)) |id| {
                 if (!params.only(&.{ .start, .patchrev })) return null;
-                return repoPatchRevDiffRoute(pair, id, params.start() orelse return null, pathValue(segments.rest()) orelse return null);
+                const file = pathValue(segments.rest()) orelse return null;
+                return repoPatchRevDiffRoute(pair, id, params.start() orelse return null, file.slice());
             }
             if (!params.only(&.{ .start, .branch, .tag, .object, .base })) return null;
             const base_oid = params.values.get(.base) orelse return null;
             const start = params.start() orelse return null;
             const ref = params.ref() catch return null;
             const file = pathValue(segments.rest()) orelse return null;
-            return repoDiffRoute(pair, if (ref) |r| r.kind else null, if (ref) |r| r.value else "", start, file, base_oid);
+            return repoDiffRoute(pair, if (ref) |r| r.kind else null, if (ref) |r| r.value else "", start, file.slice(), base_oid);
         }
         return null; // unknown sub-path
     }

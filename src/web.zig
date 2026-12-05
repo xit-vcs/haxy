@@ -1694,7 +1694,7 @@ fn sendRaw(
     var moment = repo.core.latestMoment() catch return respondFileNotFound(request);
     const state = rp.Repo(repo_kind, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
     const name, const blob_oid = blob: {
-        var tree_dir = tr.TreeDir(repo_kind, repo_opts).init(state, io, allocator, &resolved.oid, raw.path) catch return respondFileNotFound(request);
+        var tree_dir = tr.TreeDir(repo_kind, repo_opts).init(state, io, allocator, &resolved.oid, raw.path.slice()) catch return respondFileNotFound(request);
         defer tree_dir.deinit();
         // a directory has no file name
         const file_name = tree_dir.file_name orelse return respondFileNotFound(request);
