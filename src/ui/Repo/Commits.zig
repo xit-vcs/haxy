@@ -791,7 +791,9 @@ pub const View = struct {
                 // a file's history narrows the diff to that file
                 const diff_route = self.data.handle.location.commitDiffRoute(commit.oid, commit.parent_oid, self.data.path) orelse return error.RouteTooLong;
                 try items.append(allocator, .{ .text = "view diff", .link = try pa.allocator().print("a:{s}", .{try diff_route.toUrl(pa)}) });
-                try items.append(allocator, .{ .text = "view files at this commit", .link = try filesObjectLink(pa, self.data.handle.location, commit.oid) });
+                // and the files link to that file
+                const files_text = if (self.data.path.len == 0) "view files at this commit" else "view file at this commit";
+                try items.append(allocator, .{ .text = files_text, .link = try filesObjectLink(pa, self.data.handle.location, commit.oid, self.data.path) });
                 if (commit.merge) if (self.data.handle.location.commitsMergeRoute(commit.oid)) |route| {
                     try items.append(allocator, .{ .text = "view commits from this merge", .link = try pa.allocator().print("a:{s}", .{try route.toUrl(pa)}) });
                 };
@@ -973,10 +975,10 @@ fn nextPageLink(page_arena: *std.heap.ArenaAllocator, data: *const Self, oid: []
     return page_arena.allocator().print("a:{s}", .{url});
 }
 
-// the "a:" link to the files tab at commit `oid` (an object ref), at its root
-// directory, within `location`.
-fn filesObjectLink(page_arena: *std.heap.ArenaAllocator, location: ui.RoutablePage.RepoLocation, oid: []const u8) ![]const u8 {
-    const route = location.filesRoute(.object, oid, "", 0) orelse return error.RouteTooLong;
+// the "a:" link to the files tab at commit `oid` (an object ref), at `path`,
+// within `location`.
+fn filesObjectLink(page_arena: *std.heap.ArenaAllocator, location: ui.RoutablePage.RepoLocation, oid: []const u8, path: []const u8) ![]const u8 {
+    const route = location.filesRoute(.object, oid, path, 0) orelse return error.RouteTooLong;
     const url = try route.toUrl(page_arena);
     return page_arena.allocator().print("a:{s}", .{url});
 }
