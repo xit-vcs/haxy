@@ -15,6 +15,7 @@ const rf = xit.ref;
 const bch = xit.branch;
 const ui = hx.ui;
 const find = hx.find;
+const torrent = hx.torrent;
 const srch_cmmt = hx.search_commit;
 const fork = hx.fork;
 const pch = hx.pch;
@@ -387,7 +388,7 @@ pub fn main(init: std.process.Init) !void {
                 // its chunks are the same one and each repo stores it in a few kilobytes.
                 const model = try repo_dir.createFile(io, "model.bin", .{});
                 defer model.close(io);
-                try model.setLength(io, ui.Repo.Files.large_file_size + 1);
+                try model.setLength(io, torrent.large_file_size + 1);
             }
 
             try template_repo.add(io, allocator, &.{ "README.md", "docs/dev/contribute.md", "model.bin" });
@@ -1603,7 +1604,7 @@ fn commitEventsAtRef(
 // append `ctx` to the repo's history as one transaction. the fixtures write a
 // few states the normal paths have no way to produce
 // fixtures commit directly, so the ref tips are indexed by hand. a fork gets
-// no commit index, as in production.
+// no commit index or torrent, as in production.
 const Reindex = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1614,7 +1615,10 @@ const Reindex = struct {
         var moment = try rp.Repo(.xit, .{}).DB.HashMap(.read_write).init(cursor.*);
         const state = rp.Repo(.xit, .{}).State(.read_write){ .core = ctx.core, .extra = .{ .moment = &moment } };
         _ = try find.refreshInTransaction(.{}, state, &moment, ctx.io, ctx.allocator, null);
-        if (ctx.commits) _ = try srch_cmmt.refreshInTransaction(.{}, state, &moment, ctx.io, ctx.allocator, &.{}, null);
+        if (ctx.commits) {
+            _ = try srch_cmmt.refreshInTransaction(.{}, state, &moment, ctx.io, ctx.allocator, &.{}, null);
+            _ = try torrent.refreshInTransaction(.{}, state, &moment, ctx.io, ctx.allocator, null);
+        }
     }
 };
 

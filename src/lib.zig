@@ -5,6 +5,7 @@ pub const event = @import("./event.zig");
 pub const notify = @import("./notify.zig");
 pub const push = @import("./push.zig");
 pub const find = @import("./find.zig");
+pub const torrent = @import("./torrent.zig");
 pub const search = @import("./search.zig");
 pub const search_commit = @import("./search_commit.zig");
 pub const fork = @import("./fork.zig");

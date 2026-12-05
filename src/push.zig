@@ -9,6 +9,7 @@ const evt = @import("event.zig");
 const pch = @import("patch.zig");
 const find = @import("find.zig");
 const srch_cmmt = @import("search_commit.zig");
+const torrent = @import("torrent.zig");
 const fork = @import("fork.zig");
 const serve_common = @import("serve_common.zig");
 const ssh = @import("serve_ssh_protocol.zig");
@@ -292,6 +293,7 @@ pub fn receivePackAndConsume(
             defer moves.deinit(ctx.allocator);
             for (ctx.updates.items.items) |update| try moves.append(ctx.allocator, .{ .old_oid = update.old_oid, .new_oid = update.new_oid });
             _ = try srch_cmmt.refreshInTransaction(repo_opts, state, &moment, ctx.io, ctx.allocator, moves.items, ctx.sideband);
+            _ = try torrent.refreshInTransaction(repo_opts, state, &moment, ctx.io, ctx.allocator, ctx.sideband);
 
             try writeUndo(repo_opts, state, ctx.io, ctx.allocator, ctx.author, ctx.updates.items.items, ctx.before);
             // the indexes count against the limit too

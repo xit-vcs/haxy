@@ -8,6 +8,7 @@ const evt = @import("./event.zig");
 const serve_common = @import("./serve_common.zig");
 const serve_http = @import("./serve_http.zig");
 const popularity = @import("./popularity.zig");
+const torrent = @import("./torrent.zig");
 const ui = @import("./ui.zig");
 const fork = @import("./fork.zig");
 const pch = @import("./patch.zig");
@@ -287,6 +288,8 @@ fn handleRequest(
 
     // hugging face hub clients name a repo owner/name, which no page url does
     if (host == .server) if (hubRequest(uri)) |hub| return serveHub(io, request, allocator, hub, host, peer);
+    // a repo's torrent, and the files its web seed downloads
+    if (host == .server) if (torrentRequest(path)) |torrent_request| return serveTorrent(io, request, allocator, torrent_request, host, peer);
 
     // raw files and attachments serve bytes rather than a page, so they are
     // matched before the routable pages
@@ -1555,13 +1558,26 @@ fn sendAttachment(
     try respondBlob(request, allocator, &object_reader, record.name, record.blob_oid, null, null);
 }
 
-// the offset a resumed download asks for. other ranges get the whole blob.
-fn resumeOffset(request: *std.http.Server.Request, etag: []const u8, total: u64) ?u64 {
-    const range = getHeader(request, "range") orelse return null;
+// the bytes a range request asks for, its end inclusive, or null for the
+// whole blob. only a single range with a start is honored.
+fn requestRange(request: *std.http.Server.Request, etag: []const u8, total: u64) error{RangeNotSatisfiable}!?struct { start: u64, end: u64 } {
+    const value = getHeader(request, "range") orelse return null;
     if (getHeader(request, "if-range")) |if_range| if (!std.mem.eql(u8, if_range, etag)) return null;
-    if (!std.mem.startsWith(u8, range, "bytes=") or !std.mem.endsWith(u8, range, "-")) return null;
-    const start = std.fmt.parseInt(u64, range["bytes=".len .. range.len - 1], 10) catch return null;
-    return if (start < total) start else null;
+    const first_text, const last_text = std.mem.cut(u8, std.mem.cutPrefix(u8, value, "bytes=") orelse return null, "-") orelse return null;
+    const start = std.fmt.parseInt(u64, first_text, 10) catch return null;
+    const last = if (last_text.len == 0) std.math.maxInt(u64) else std.fmt.parseInt(u64, last_text, 10) catch return null;
+    if (last < start) return null;
+    // a resumed download of a complete file asks from its end
+    if (start >= total) return error.RangeNotSatisfiable;
+    return .{ .start = start, .end = @min(last, total - 1) };
+}
+
+fn respondRangeNotSatisfiable(request: *std.http.Server.Request, total: u64) !void {
+    var content_range_buf: [72]u8 = undefined;
+    try request.respond("", .{
+        .status = .range_not_satisfiable,
+        .extra_headers = &.{.{ .name = "content-range", .value = try std.fmt.bufPrint(&content_range_buf, "bytes */{d}", .{total}) }},
+    });
 }
 
 // stream a blob named `name`: an image or markdown shows inline, anything else downloads
@@ -1589,7 +1605,7 @@ fn respondBlob(
         });
     };
 
-    const start = resumeOffset(request, etag, total_size);
+    const range = requestRange(request, etag, total_size) catch return respondRangeNotSatisfiable(request, total_size);
 
     const content_type = inlineContentType(name);
     const encoded_name = try ui.urlEncodeRef(allocator, name);
@@ -1612,18 +1628,18 @@ fn respondBlob(
         .{ .name = "etag", .value = etag },
         .{
             .name = "content-range",
-            .value = if (start) |s| try std.fmt.bufPrint(&content_range_buf, "bytes {d}-{d}/{d}", .{ s, total_size - 1, total_size }) else "",
+            .value = if (range) |r| try std.fmt.bufPrint(&content_range_buf, "bytes {d}-{d}/{d}", .{ r.start, r.end, total_size }) else "",
         },
     };
-    const body_len = total_size - (start orelse 0);
+    const body_len = if (range) |r| r.end - r.start + 1 else total_size;
     const first_header: usize = if (xet != null) 0 else if (repo_commit != null) 2 else 3;
 
     var send_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&send_buf, .{
         .content_length = body_len,
         .respond_options = .{
-            .status = if (start == null) .ok else .partial_content,
-            .extra_headers = headers[first_header..if (start == null) headers.len - 1 else headers.len],
+            .status = if (range == null) .ok else .partial_content,
+            .extra_headers = headers[first_header..if (range == null) headers.len - 1 else headers.len],
         },
     });
     if (body.isEliding()) {
@@ -1631,7 +1647,7 @@ fn respondBlob(
         return;
     }
 
-    if (start) |s| try object_reader.seekTo(s);
+    if (range) |r| try object_reader.seekTo(r.start);
     try object_reader.interface.streamExact64(&body.writer, body_len);
     try body.end();
 }
@@ -1714,6 +1730,158 @@ fn respondFileNotFound(request: *std.http.Server.Request) !void {
         .status = .not_found,
         .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }},
     });
+}
+
+// a torrent url: the repo's metainfo, or a file at the commit its web seed names
+const TorrentRequest = struct {
+    // "/<owner>:<name>"
+    base: []const u8,
+    // url-encoded, after the commit and the torrent's name. null for the metainfo.
+    file: ?struct { commit: []const u8, path: []const u8 } = null,
+};
+
+// a fork's identity is no repo base, so it never matches
+fn torrentRequest(path: []const u8) ?TorrentRequest {
+    if (path.len < 2 or path[0] != '/') return null;
+    var segments = std.mem.splitScalar(u8, path[1..], '/');
+    const base = path[0 .. 1 + (segments.next() orelse return null).len];
+    _ = repoBaseIdentity(base) orelse return null;
+    if (!std.mem.eql(u8, segments.next() orelse return null, "torrent")) return null;
+    const commit = segments.next() orelse return .{ .base = base };
+    // clients put the torrent's name before a file's path
+    _ = segments.next() orelse return null;
+    return .{ .base = base, .file = .{ .commit = commit, .path = segments.rest() } };
+}
+
+// only public repos are served, whoever asks, as hub requests are
+fn serveTorrent(
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    torrent_request: TorrentRequest,
+    host: Host,
+    peer: std.Io.net.IpAddress,
+) !void {
+    if (!try mayRead(io, allocator, null, host, torrent_request.base)) return respondRepoNotFound(request);
+    const request_repo = (try requestRepoSource(io, allocator, host, torrent_request.base)) orelse return respondRepoNotFound(request);
+    defer request_repo.deinit(allocator);
+    const identity = ui.RoutablePage.RepoIdentity.parse(torrent_request.base[1..]) orelse return respondRepoNotFound(request);
+    // a server's repos are all xit repos
+    var any_repo = try rp.AnyRepo(.xit, .{}).open(io, allocator, request_repo.source.localInitOpts());
+    defer any_repo.deinit(io, allocator);
+    // the headers can't be read once the response is sent
+    const client_address = serve_http.clientAddress(peer, getHeader(request, "x-forwarded-for"));
+    switch (any_repo) {
+        inline else => |*repo| if (torrent_request.file) |file| {
+            try sendSeedFile(repo.self_repo_opts, io, request, allocator, repo, file.commit, file.path);
+        } else if (try sendMetainfo(repo.self_repo_opts, io, request, allocator, repo, identity, host.server.web_url)) {
+            // adding the torrent counts as a fetch
+            if (evt.parseRepoPath(host.server.users_path, request_repo.source.path)) |location| {
+                if (client_address) |address| popularity.count(io, allocator, host.server.users_path, location, address);
+            }
+        },
+    }
+}
+
+// respond with the repo's torrent, reporting whether it has one
+fn sendMetainfo(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    repo: *rp.Repo(.xit, repo_opts),
+    identity: ui.RoutablePage.RepoIdentity,
+    web_url: []const u8,
+) !bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const written = blk: {
+        // an empty repo has no moment, and so no torrent
+        var moment = repo.core.latestMoment() catch break :blk null;
+        const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+        var out: std.Io.Writer.Allocating = .init(aa);
+        const repo_url = try aa.print("{s}/{s}", .{ web_url, identity.identity });
+        if (!try torrent.writeMetainfo(repo_opts, state, io, allocator, &out.writer, identity.name, repo_url)) break :blk null;
+        break :blk out.written();
+    } orelse {
+        try request.respond("this repo has no torrent", .{
+            .status = .not_found,
+            .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }},
+        });
+        return false;
+    };
+    const disposition = try aa.print("attachment; filename*=UTF-8''{s}.torrent", .{try ui.urlEncodeRef(aa, identity.name)});
+    try request.respond(written, .{ .extra_headers = &.{
+        .{ .name = "content-type", .value = "application/x-bittorrent" },
+        .{ .name = "content-disposition", .value = disposition },
+    } });
+    return true;
+}
+
+// a file at the commit a torrent's web seed names
+fn sendSeedFile(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    repo: *rp.Repo(.xit, repo_opts),
+    commit: []const u8,
+    encoded_path: []const u8,
+) !void {
+    const hex_len = comptime hash.hexLen(repo_opts.hash);
+    if (commit.len != hex_len) return respondFileNotFound(request);
+    var moment = repo.core.latestMoment() catch return respondFileNotFound(request);
+    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+
+    const decoded = try allocator.dupe(u8, encoded_path);
+    defer allocator.free(decoded);
+    const path = std.mem.trim(u8, std.Uri.percentDecodeInPlace(decoded), "/");
+    const file_name, const blob_oid = blob: {
+        var tree_dir = tr.TreeDir(.xit, repo_opts).init(state, io, allocator, commit[0..hex_len], path) catch return respondPadFile(request, path);
+        defer tree_dir.deinit();
+        const file_name = tree_dir.file_name orelse return respondPadFile(request, path);
+        break :blob .{ file_name, std.fmt.bytesToHex((tree_dir.entries.get(file_name) orelse unreachable).oid, .lower) };
+    };
+    var object_reader = obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &blob_oid) catch return respondFileNotFound(request);
+    defer object_reader.deinit();
+    // a submodule's commit isn't a blob
+    if (object_reader.header().kind != .blob) return respondFileNotFound(request);
+    try respondBlob(request, allocator, &object_reader, file_name, &blob_oid, null, null);
+}
+
+// the zeros of a torrent's pad file, which some clients ask the web seed for.
+// any other path is not found.
+fn respondPadFile(request: *std.http.Server.Request, path: []const u8) !void {
+    const total = std.fmt.parseInt(u64, std.mem.cutPrefix(u8, path, ".pad/") orelse return respondFileNotFound(request), 10) catch return respondFileNotFound(request);
+    if (total == 0 or total >= torrent.piece_len) return respondFileNotFound(request);
+    const range = requestRange(request, "", total) catch return respondRangeNotSatisfiable(request, total);
+
+    var content_range_buf: [72]u8 = undefined;
+    const headers = [_]std.http.Header{
+        .{ .name = "content-type", .value = "application/octet-stream" },
+        .{ .name = "accept-ranges", .value = "bytes" },
+        .{
+            .name = "content-range",
+            .value = if (range) |r| try std.fmt.bufPrint(&content_range_buf, "bytes {d}-{d}/{d}", .{ r.start, r.end, total }) else "",
+        },
+    };
+    const body_len = if (range) |r| r.end - r.start + 1 else total;
+
+    var send_buf: [64 * 1024]u8 = undefined;
+    var body = try request.respondStreaming(&send_buf, .{
+        .content_length = body_len,
+        .respond_options = .{
+            .status = if (range == null) .ok else .partial_content,
+            .extra_headers = headers[0..if (range == null) headers.len - 1 else headers.len],
+        },
+    });
+    if (body.isEliding()) {
+        try body.flush();
+        return;
+    }
+    try body.writer.splatByteAll(0, @intCast(body_len));
+    try body.end();
 }
 
 // what a hugging face hub client asks for: a repo's info, a dir's listing, a
@@ -1871,7 +2039,7 @@ fn sendHub(
     const file_id = blob_oid ++ @as([64 - blob_oid.len]u8, @splat('0'));
     const refresh_route = try aa.print("{s}/api/models/{s}/{s}/xet-read-token/{s}", .{ web_url, hub.owner, hub.name, commit_oid });
     // the files tab shows the hf command for the same files
-    try respondBlob(request, allocator, &object_reader, file_name, &blob_oid, &commit_oid, if (object_reader.header().size > ui.Repo.Files.large_file_size)
+    try respondBlob(request, allocator, &object_reader, file_name, &blob_oid, &commit_oid, if (object_reader.header().size > torrent.large_file_size)
         .{ .hash = &file_id, .refresh_route = refresh_route }
     else
         null);
@@ -1915,7 +2083,7 @@ fn sendXet(
         defer object_reader.deinit();
         const size = object_reader.header().size;
         // only a blob large enough to be offered over xet, which no attachment is
-        if (object_reader.header().kind != .blob or size <= ui.Repo.Files.large_file_size) return respondHubNotFound(request, "EntryNotFound");
+        if (object_reader.header().kind != .blob or size <= torrent.large_file_size) return respondHubNotFound(request, "EntryNotFound");
         if (first >= size) return request.respond("bad range", .{ .status = .range_not_satisfiable });
 
         const Range = struct { start: u64, end: u64 };
@@ -1957,7 +2125,7 @@ fn sendXet(
     var object_reader = obj.ObjectReader(.xit, repo_opts).init(state, io, aa, oid[0..hex_len]) catch return respondHubNotFound(request, "EntryNotFound");
     defer object_reader.deinit();
     const size = object_reader.header().size;
-    if (object_reader.header().kind != .blob or size <= ui.Repo.Files.large_file_size) return respondHubNotFound(request, "EntryNotFound");
+    if (object_reader.header().kind != .blob or size <= torrent.large_file_size) return respondHubNotFound(request, "EntryNotFound");
     const term_start = @as(u64, term) * xet_term_size;
     if (term_start >= size) return respondHubNotFound(request, "EntryNotFound");
     const term_len = @min(size - term_start, xet_term_size);

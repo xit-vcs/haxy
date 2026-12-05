@@ -247,7 +247,7 @@ pub fn refreshInTransaction(
                 progress.report(repo_opts, io, progress_ctx_maybe, .{ .start = .{ .kind = .writing_patch, .estimated_total_items = 0 } });
                 var paths = std.heap.ArenaAllocator.init(allocator);
                 defer paths.deinit();
-                try indexTree(repo_opts, state.readOnly(), io, allocator, paths.allocator(), files, &key, "", &tree, progress_ctx_maybe);
+                try indexTree(repo_opts, state.readOnly(), io, allocator, paths.allocator(), files, &key, "", &tree, 0, progress_ctx_maybe);
             }
             progress.report(repo_opts, io, progress_ctx_maybe, .{ .end = .writing_patch });
 
@@ -270,8 +270,10 @@ fn indexTree(
     key: *std.ArrayList(u8),
     prefix: []const u8,
     oid: *const [hash.hexLen(repo_opts.hash)]u8,
+    depth: usize,
     progress_ctx_maybe: ?repo_opts.ProgressCtx,
 ) !void {
+    if (depth > tr.max_tree_depth) return error.TreeTooDeep;
     var object = try obj.Object(.xit, repo_opts).init(state, io, allocator, oid);
     defer object.deinit();
     const tree = switch (object.content) {
@@ -282,7 +284,7 @@ fn indexTree(
         if (progress.cancelled(repo_opts, progress_ctx_maybe)) return error.ClientGone;
         const path = try fs.joinPath(paths, &.{ prefix, name });
         if (tree_entry.isTree()) {
-            try indexTree(repo_opts, state, io, allocator, paths, files, key, path, &std.fmt.bytesToHex(tree_entry.oid, .lower), progress_ctx_maybe);
+            try indexTree(repo_opts, state, io, allocator, paths, files, key, path, &std.fmt.bytesToHex(tree_entry.oid, .lower), depth + 1, progress_ctx_maybe);
         } else if (indexedOid(repo_opts.hash, tree_entry)) |bytes| {
             try fileKey(allocator, key, path);
             try files.put(key.items, .{ .bytes = bytes });

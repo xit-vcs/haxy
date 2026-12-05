@@ -14,6 +14,7 @@ const Grid = xitui.grid.Grid;
 const Focus = xitui.focus.Focus;
 const inp = @import("../input.zig");
 const fnd = @import("../../find.zig");
+const torrent = @import("../../torrent.zig");
 const md = @import("../../markdown.zig");
 const Markdown = @import("Markdown.zig");
 
@@ -30,10 +31,6 @@ const max_markdown_lines = 2000;
 // budget for the total bytes of file content preloaded (windowed) per page,
 // so selecting a preloaded file shows its contents without a reload.
 const max_preloaded_bytes = 256 * 1024;
-
-// a file larger than this is one the server lets the hf client download in
-// parallel pieces, which is what makes that client worth its setup
-pub const large_file_size = 64 * 1024 * 1024;
 
 // minimum preload budget charged per preloaded file, so directories full of
 // small binary files (which emit 0 lines) still stop preloading promptly.
@@ -66,7 +63,7 @@ pub const Entry = struct {
     // whether this file's content was read; unloaded files load via their
     // "a:" link.
     loaded: bool = false,
-    // whether the file is larger than large_file_size
+    // whether the file is larger than torrent.large_file_size
     is_large: bool = false,
     // whether the window shows each line's commit, which only the route's
     // selected file can. its commits and their labels are parallel to `lines`.
@@ -395,7 +392,7 @@ fn fileEntry(
         const oid_hex = std.fmt.bytesToHex(oid, .lower);
         var reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, gpa, &oid_hex) catch return entry;
         defer reader.deinit();
-        entry.is_large = reader.header().size > large_file_size;
+        entry.is_large = reader.header().size > torrent.large_file_size;
         // avoid reading unselected files larger than the remaining preload budget.
         if (!force_load and reader.header().size > max_preloaded_bytes -| preloaded_bytes.*) return entry;
     }

@@ -8,6 +8,7 @@ const rf = xit.ref;
 const mrg = xit.merge;
 const find = @import("find.zig");
 const srch_cmmt = @import("search_commit.zig");
+const torrent = @import("torrent.zig");
 const fork = @import("fork.zig");
 const serve_common = @import("serve_common.zig");
 const progress = @import("./progress.zig");
@@ -1211,6 +1212,7 @@ fn mergeInner(
                 // the commit index deriving from the old tip's version
                 _ = try find.refreshInTransaction(repo_opts, state, &moment, ctx.io, ctx.allocator, null);
                 _ = try srch_cmmt.refreshInTransaction(repo_opts, state, &moment, ctx.io, ctx.allocator, &.{.{ .old_oid = &before_oid, .new_oid = &after_oid }}, null);
+                _ = try torrent.refreshInTransaction(repo_opts, state, &moment, ctx.io, ctx.allocator, null);
 
                 // record the merge as one undoable action.
                 try xit.undo.write(repo_opts, state, std.Io.Timestamp.now(ctx.io, .real).toSeconds(), .{ .custom = .{ .action_kind = merge_undo_action } });

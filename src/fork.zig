@@ -3,6 +3,7 @@ const evt = @import("event.zig");
 const copy = @import("copy.zig");
 const find = @import("find.zig");
 const srch_cmmt = @import("search_commit.zig");
+const torrent = @import("torrent.zig");
 const xit = @import("xit");
 const rp = xit.repo;
 const hash = xit.hash;
@@ -174,9 +175,10 @@ fn copyTarget(
                     else => |other| return other,
                 };
 
-                // forks aren't searched, so the copied versions would linger
-                // with nothing to prune them
+                // forks aren't searched and have no torrent, so the copied
+                // versions would linger with nothing to prune them
                 _ = try moment.remove(hash.hashInt(repo_opts.hash, srch_cmmt.index_key));
+                _ = try moment.remove(hash.hashInt(repo_opts.hash, torrent.index_key));
 
                 if (head_oid_maybe) |*head_oid| {
                     try rf.write(.xit, repo_opts, state, ctx.io, patch_path, .{ .oid = head_oid });
