@@ -7,6 +7,7 @@ const obj = xit.object;
 const mrg = xit.merge;
 const srch_cmmt = @import("../../search_commit.zig");
 const srch = @import("../../search.zig");
+const archive = @import("../../archive.zig");
 const xitui = xit.xitui;
 const wgt = xitui.widget;
 const layout = xitui.layout;
@@ -88,6 +89,8 @@ search: ?[]const u8 = null,
 // whether the viewed ref has a commit index, so the search box shows and a
 // search: route resolves. travels in the page json for the wasm view.
 search_available: bool = false,
+// the viewed branch or tag downloads as a tar.gz
+archive_available: bool = false,
 // an object view or a base-bounded list searches the default branch: that
 // branch's url-encoded name, when it is indexed
 default_branch: []const u8 = "",
@@ -274,6 +277,8 @@ pub fn init(
         .message = message,
         .search = query,
         .search_available = search_available,
+        .archive_available = (comptime repo_kind == .xit) and handle.location == .repo and resolved.ref_or_oid != .object and
+            try archive.available(repo_opts, repo, io, gpa, &resolved.oid),
         .default_branch = default_branch,
         .path = try aa.dupe(u8, path),
         .renamed_from = renamed_from,
@@ -476,7 +481,7 @@ pub const View = struct {
                     .url = try pa.allocator().print("a:{s}", .{try route.toUrl(pa)}),
                 };
             };
-            var header_view = try ui.widget.SearchHeader.init(allocator, session, data.handle, " search ", data.search, data.search_available, data.searchRoute() orelse return error.RouteTooLong, file_link);
+            var header_view = try ui.widget.SearchHeader.init(allocator, session, data.handle, " search ", data.search, data.search_available, data.searchRoute() orelse return error.RouteTooLong, file_link, if (data.archive_available) try data.handle.location.tarUrl(session.page_arena, data.ref_or_oid, data.ref_or_oid_value) else null);
             errdefer header_view.deinit(allocator);
             try outer.children.put(allocator, header_view.getFocus().id, .{ .widget = .{ .search_header = header_view }, .rect = null, .min_size = .{ .width = null, .height = ui.widget.SearchBox.min_size.height } });
         }

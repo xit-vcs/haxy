@@ -9,6 +9,7 @@ const serve_common = @import("./serve_common.zig");
 const serve_http = @import("./serve_http.zig");
 const popularity = @import("./popularity.zig");
 const torrent = @import("./torrent.zig");
+const archive = @import("./archive.zig");
 const ui = @import("./ui.zig");
 const fork = @import("./fork.zig");
 const pch = @import("./patch.zig");
@@ -290,6 +291,8 @@ fn handleRequest(
     if (host == .server) if (hubRequest(uri)) |hub| return serveHub(io, request, allocator, hub, host, peer);
     // a repo's torrent, and the files its web seed downloads
     if (host == .server) if (torrentRequest(path)) |torrent_request| return serveTorrent(io, request, allocator, torrent_request, host, peer);
+    // a branch or tag as a tar.gz
+    if (host == .server) if (ui.RoutablePage.fromTarUrl(path)) |tar| return serveTar(io, request, allocator, tar, host, peer);
 
     // raw files and attachments serve bytes rather than a page, so they are
     // matched before the routable pages
@@ -1751,6 +1754,103 @@ fn torrentRequest(path: []const u8) ?TorrentRequest {
     // clients put the torrent's name before a file's path
     _ = segments.next() orelse return null;
     return .{ .base = base, .file = .{ .commit = commit, .path = segments.rest() } };
+}
+
+// a branch or tag of a repo the requester may read
+fn serveTar(
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    tar: ui.RoutablePage.TarDownload,
+    host: Host,
+    peer: std.Io.net.IpAddress,
+) !void {
+    if (!try mayRead(io, allocator, request, host, tar.base)) return respondRepoNotFound(request);
+    const request_repo = (try requestRepoSource(io, allocator, host, tar.base)) orelse return respondRepoNotFound(request);
+    defer request_repo.deinit(allocator);
+    const identity = ui.RoutablePage.RepoIdentity.parse(tar.base[1..]) orelse return respondRepoNotFound(request);
+    // a server's repos are all xit repos
+    var any_repo = try rp.AnyRepo(.xit, .{}).open(io, allocator, request_repo.source.localInitOpts());
+    defer any_repo.deinit(io, allocator);
+    // the headers can't be read once the response is sent
+    const client_address = serve_http.clientAddress(peer, getHeader(request, "x-forwarded-for"));
+    switch (any_repo) {
+        inline else => |*repo| if (try sendTar(repo.self_repo_opts, io, request, allocator, repo, tar, identity.name)) {
+            // downloading the archive counts as a fetch
+            if (evt.parseRepoPath(host.server.users_path, request_repo.source.path)) |location| {
+                if (client_address) |address| popularity.count(io, allocator, host.server.users_path, location, address);
+            }
+        },
+    }
+}
+
+// compressing a tree takes a core, so few archives are built at once
+const max_archives_building = 2;
+var archives_building: std.atomic.Value(u32) = .init(0);
+
+// respond with the tar.gz of a branch or tag, reporting whether it was sent
+fn sendTar(
+    comptime repo_opts: rp.RepoOpts(.xit),
+    io: std.Io,
+    request: *std.http.Server.Request,
+    allocator: std.mem.Allocator,
+    repo: *rp.Repo(.xit, repo_opts),
+    tar: ui.RoutablePage.TarDownload,
+    name: []const u8,
+) !bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const resolved = (try ui.ResolvedRefOrOid(.xit, repo_opts).init(repo, io, aa, tar.ref_or_oid, tar.value)) orelse {
+        try respondFileNotFound(request);
+        return false;
+    };
+    // the repo page shows no button for a commit that isn't archived
+    if (!try archive.available(repo_opts, repo, io, allocator, &resolved.oid)) {
+        try respondFileNotFound(request);
+        return false;
+    }
+    // a repo with a ref has a moment
+    var moment = try repo.core.latestMoment();
+    const state = rp.Repo(.xit, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
+    const tree_oid, const mtime = blk: {
+        var commit = try obj.Object(.xit, repo_opts).initCommit(state, io, allocator, &resolved.oid);
+        defer commit.deinit();
+        break :blk .{ commit.content.commit.tree, commit.content.commit.metadata.timestamp };
+    };
+
+    // a slash in the ref name would nest the directory
+    const ref_name = std.Uri.percentDecodeInPlace(try aa.dupe(u8, tar.value));
+    std.mem.replaceScalar(u8, ref_name, '/', '-');
+    const root = try aa.print("{s}-{s}", .{ name, ref_name });
+    const disposition = try aa.print("attachment; filename*=UTF-8''{s}.tar.gz", .{try ui.urlEncodeRef(aa, root)});
+
+    const building = archives_building.fetchAdd(1, .monotonic);
+    defer _ = archives_building.fetchSub(1, .monotonic);
+    if (building >= max_archives_building) {
+        try request.respond("the server is building other archives, try again shortly", .{
+            .status = .service_unavailable,
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "text/plain" },
+                .{ .name = "retry-after", .value = "5" },
+            },
+        });
+        return false;
+    }
+
+    var send_buf: [64 * 1024]u8 = undefined;
+    var body = try request.respondStreaming(&send_buf, .{ .respond_options = .{ .extra_headers = &.{
+        .{ .name = "content-type", .value = "application/gzip" },
+        .{ .name = "content-disposition", .value = disposition },
+    } } });
+    if (body.isEliding()) {
+        try body.flush();
+        return false;
+    }
+    try archive.writeTarGz(repo_opts, state, io, allocator, &body.writer, &tree_oid, root, mtime);
+    try body.end();
+    return true;
 }
 
 // only public repos are served, whoever asks, as hub requests are

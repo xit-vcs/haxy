@@ -15,6 +15,7 @@ const Focus = xitui.focus.Focus;
 const inp = @import("../input.zig");
 const fnd = @import("../../find.zig");
 const torrent = @import("../../torrent.zig");
+const archive = @import("../../archive.zig");
 const md = @import("../../markdown.zig");
 const Markdown = @import("Markdown.zig");
 
@@ -94,6 +95,8 @@ find: ?[]const u8 = null,
 // whether the viewed tree has a file index, so the search box shows and a
 // find: route resolves. travels in the page json for the wasm view.
 find_available: bool = false,
+// the viewed branch or tag downloads as a tar.gz
+archive_available: bool = false,
 // the repo's default branch has no commit yet, so the tab shows a placeholder
 no_commits: bool = false,
 // whether the viewed commit has patch data, so a file links to its history
@@ -189,6 +192,8 @@ pub fn init(
         break :history commit.oid;
     } else null;
     const line_history_oid = if (line_history) history_oid orelse return error.NotFound else null;
+    const archive_available = (comptime repo_kind == .xit) and handle.location == .repo and resolved.ref_or_oid != .object and
+        try archive.available(repo_opts, repo, io, gpa, &resolved.oid);
 
     // the index covers branch tips only, so any other view gets no search box
     // and refuses a find: url.
@@ -225,6 +230,7 @@ pub fn init(
             .capped = capped,
             .find = value,
             .find_available = true,
+            .archive_available = archive_available,
             .history = history_oid != null,
         };
     }
@@ -286,6 +292,7 @@ pub fn init(
         .entries = entries.items,
         .capped = capped,
         .find_available = find_available,
+        .archive_available = archive_available,
         .history = history_oid != null,
     };
 }
@@ -518,7 +525,7 @@ pub const View = struct {
 
         // the search box and the clone url at the top. local mode has neither.
         if (session.data.host_kind == .server) {
-            var header_view = try ui.widget.SearchHeader.init(allocator, session, data.handle, " find file ", data.find, data.find_available, data.filesRoute("", 0) orelse return error.RouteTooLong, null);
+            var header_view = try ui.widget.SearchHeader.init(allocator, session, data.handle, " find file ", data.find, data.find_available, data.filesRoute("", 0) orelse return error.RouteTooLong, null, if (data.archive_available) try data.handle.location.tarUrl(session.page_arena, data.ref_or_oid, data.ref_or_oid_value) else null);
             errdefer header_view.deinit(allocator);
             try outer.children.put(allocator, header_view.getFocus().id, .{ .widget = .{ .search_header = header_view }, .rect = null, .min_size = .{ .width = null, .height = ui.widget.SearchBox.min_size.height } });
         }

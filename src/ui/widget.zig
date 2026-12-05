@@ -1385,6 +1385,8 @@ pub const SearchHeader = struct {
         show_input: bool,
         action: ui.RoutablePage,
         link: ?Link,
+        // where the viewed branch or tag downloads from as a tar.gz
+        tar_url: ?[]const u8,
     ) !SearchHeader {
         var scroll = try HeaderScroll.init(allocator, session);
         errdefer scroll.deinit(allocator);
@@ -1416,7 +1418,7 @@ pub const SearchHeader = struct {
         }
 
         if (session.data.host_kind == .server) {
-            if (try CopyableText.initClone(allocator, session, handle)) |value| {
+            if (try CopyableText.initClone(allocator, session, handle, tar_url)) |value| {
                 var clone_url = value;
                 errdefer clone_url.deinit(allocator);
                 const min_width = clone_url.minWidth();
@@ -2213,12 +2215,14 @@ pub const CopyableText = struct {
         return .{ .box = box, .session = session, .choices = owned_choices, .selected = initial };
     }
 
-    pub fn initClone(allocator: std.mem.Allocator, session: *ui.Session, handle: ui.RepoHandle) !?CopyableText {
+    pub fn initClone(allocator: std.mem.Allocator, session: *ui.Session, handle: ui.RepoHandle, tar_url: ?[]const u8) !?CopyableText {
         const aa = session.page_arena.allocator();
         var choices: [4]Choice = undefined;
         var count: usize = 0;
         switch (handle.location) {
             .repo => |identity| {
+                // the web serves the tar.gz, so the ssh choice of a private repo offers it too
+                const download_link = if (tar_url) |tar| try aa.print(ui.raw_link_prefix ++ "{s}", .{tar}) else null;
                 if (session.data.git_ssh_url) |ssh_url| {
                     const url = try aa.print("{s}/{s}", .{ ssh_url, identity });
                     choices[count] = .{
@@ -2226,6 +2230,7 @@ pub const CopyableText = struct {
                         .text = url,
                         .copyable_text = try aa.print("{s}git clone {s}", .{ session.data.git_ssh_prefix, url }),
                         .label = " clone ",
+                        .download_link = download_link,
                     };
                     count += 1;
                 }
@@ -2237,6 +2242,7 @@ pub const CopyableText = struct {
                         .text = url,
                         .copyable_text = try aa.print("git clone {s}", .{url}),
                         .label = " clone ",
+                        .download_link = download_link,
                     };
                     count += 1;
                     // the hf client, which reads public repos, names one owner/name.

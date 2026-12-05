@@ -130,6 +130,11 @@ pub fn refreshInTransaction(
     for (tips.keys(), tips.values()) |tip_key, *tip| {
         const entry = try index.putCursor(tip_key);
 
+        // a tree no bigger than a large file holds none, so it isn't walked
+        if (try xit.patch.readCommitStats(repo_opts, read_state.extra.moment, tip)) |stats| {
+            if (stats.tree_bytes <= large_file_size) continue;
+        }
+
         var files_arena = std.heap.ArenaAllocator.init(allocator);
         defer files_arena.deinit();
         const fa = files_arena.allocator();

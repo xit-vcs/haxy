@@ -352,6 +352,7 @@ pub const RoutablePage = union(enum) {
     const files_seg = "files";
     // serves a file's bytes rather than a page
     const raw_seg = "raw";
+    const tar_seg = "tar";
     // a files route whose file shows each line's commit
     const blame_seg = "blame";
     const commits_seg = "commits";
@@ -577,6 +578,14 @@ pub const RoutablePage = union(enum) {
                     forkFilesRoute(f.identity, f.id, value, path, line)
                 else
                     null,
+            };
+        }
+
+        // the url a branch or tag downloads from as a tar.gz, null for anything else
+        pub fn tarUrl(self: RepoLocation, arena: *std.heap.ArenaAllocator, ref_or_oid: RefOrOid, value: []const u8) !?[]const u8 {
+            return switch (self) {
+                .repo => |repo_identity| try arena.allocator().print("{s}/" ++ tar_seg ++ "/{s}:{s}", .{ try repoUrlPrefix(arena, repo_identity), @tagName(ref_or_oid), value }),
+                .fork => null,
             };
         }
 
@@ -1561,6 +1570,28 @@ pub const RoutablePage = union(enum) {
         if (!params.only(&.{ .branch, .tag, .object })) return null;
         const ref = (params.ref() catch return null) orelse return null;
         return .{ .base = base, .ref_or_oid = ref.kind, .value = ref.value, .path = pathValue(segments.rest()) orelse return null };
+    }
+
+    pub const TarDownload = struct {
+        // "/<owner>:<name>"
+        base: []const u8,
+        ref_or_oid: RefOrOid,
+        // url-encoded, as routes hold it
+        value: []const u8,
+    };
+
+    // parse the url of a branch's or tag's tar.gz
+    pub fn fromTarUrl(path: []const u8) ?TarDownload {
+        if (path.len < 2 or path[0] != '/') return null;
+        var segments = std.mem.splitScalar(u8, path[1..], '/');
+        const base = path[0 .. 1 + (segments.next() orelse return null).len];
+        if (!std.mem.eql(u8, segments.next() orelse return null, tar_seg)) return null;
+        var params = Params{};
+        params.scanPairs(&segments) catch return null;
+        if (!params.only(&.{ .branch, .tag })) return null;
+        const ref = (params.ref() catch return null) orelse return null;
+        if (segments.rest().len != 0) return null;
+        return .{ .base = base, .ref_or_oid = ref.kind, .value = ref.value };
     }
 
     // a thread remove view's url: the thread, then any comment and attachment
