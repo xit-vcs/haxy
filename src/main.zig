@@ -4,6 +4,7 @@ const rp = xit.repo;
 const cmd = @import("./command.zig");
 const srv = @import("./serve.zig");
 const ui = @import("./ui.zig");
+const SmpAllocator = @import("./SmpAllocator.zig");
 
 // cook the terminal before a panic/segfault trace is printed, so the trace
 // isn't mangled by raw mode and the alternate buffer
@@ -20,7 +21,7 @@ pub const RunOpts = struct {
 };
 
 pub fn main(init: std.process.Init) !u8 {
-    const allocator = std.heap.smp_allocator;
+    const allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &SmpAllocator.vtable };
 
     var threaded = std.Io.Threaded.init(allocator, .{
         .environ = init.minimal.environ,

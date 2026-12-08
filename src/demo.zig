@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hx = @import("./lib.zig");
+const SmpAllocator = @import("./SmpAllocator.zig");
 const srv = hx.serve;
 const evt = hx.event;
 const xit = hx.xit;
@@ -27,7 +28,7 @@ const notify = hx.notify;
 pub const std_options_debug_io = xit.xitui.terminal.crash_debug_io;
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = std.heap.smp_allocator;
+    const allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &SmpAllocator.vtable };
 
     var threaded = std.Io.Threaded.init(allocator, .{
         .environ = init.minimal.environ,
