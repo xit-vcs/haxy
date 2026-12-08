@@ -1,4 +1,5 @@
-// a copy of zig 0.17.1's std.heap.SmpAllocator
+// a copy of zig 0.17.1's std.heap.SmpAllocator whose alloc searches every slot before mapping a slab.
+// remove once https://codeberg.org/ziglang/zig/issues/36969 is fixed.
 
 //! An allocator that is designed for ReleaseFast optimization mode, with
 //! multi-threading enabled.
@@ -54,8 +55,6 @@ const slab_len: usize = @max(std.heap.page_size_max, 64 * 1024);
 /// Because of storing free list pointers, the minimum size class is 3.
 const min_class = math.log2(@sizeOf(usize));
 const size_class_count = math.log2(slab_len) - min_class;
-/// Before mapping a fresh page, `alloc` will rotate this many times.
-const max_alloc_search = 1;
 
 const Thread = struct {
     /// Avoid false sharing.
@@ -150,7 +149,7 @@ fn alloc(context: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u
             return @ptrFromInt(next_addr);
         }
 
-        if (search_count >= max_alloc_search) {
+        if (search_count >= getCpuCount()) {
             @branchHint(.likely);
             defer t.unlock();
             // slab alignment here ensures the % slab len earlier catches the end of slots.
