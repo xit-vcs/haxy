@@ -27,7 +27,7 @@ pub const View = struct {
         const saved_fields = if (session.formFeedback(.user)) |saved| saved.fields else null;
 
         {
-            var name = try wgt.TextInput.init(allocator, .{ .top_label = .{ .text = " name " }, .name = "name", .visible_width = 30, .round_corners = true, .render_content = session.is_terminal });
+            var name = try wgt.TextInput.init(allocator, .{ .top_label = .{ .text = " username " }, .name = "name", .visible_width = 30, .round_corners = true, .render_content = session.is_terminal });
             errdefer name.deinit(allocator);
             name.getFocus().mode = .all;
             if (saved_fields) |saved| try name.setContent(allocator, saved.name);
@@ -74,11 +74,11 @@ pub const View = struct {
         self.clearGrid();
         const failure = if (self.session.formFeedback(.user)) |saved| saved.failure else null;
         (try formField(self.formBox(), "name")).options.top_label.text = if (failure) |value| switch (value) {
-            .required_name => " name (required) ",
-            .invalid_name => " name (invalid) ",
-            .name_taken => " name (taken) ",
-            else => " name ",
-        } else " name ";
+            .required_name => " username (required) ",
+            .invalid_name => " username (3-32 letters, digits, -) ",
+            .name_taken => " username (taken) ",
+            else => " username ",
+        } else " username ";
         (try formField(self.formBox(), "email")).options.top_label.text = if (failure) |value| switch (value) {
             .required_email => " email (required) ",
             .email_taken => " email (taken) ",
