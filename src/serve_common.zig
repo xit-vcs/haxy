@@ -89,6 +89,8 @@ pub fn runListener(
                 const stream = self.net_server.accept(self.io) catch |accept_err| {
                     if (accept_err == error.Canceled) return;
                     logError(self.io, self.err, "{s} accept failed: {s}\n", .{ self.name, @errorName(accept_err) });
+                    // the cause, often running out of files, rarely clears at once
+                    self.io.sleep(.fromMilliseconds(100), .awake) catch return;
                     continue;
                 };
                 const in_flight = active.count.fetchAdd(1, .acq_rel);
