@@ -160,7 +160,20 @@ pub fn handleConnection(
             .local => {},
         }
 
-        try pages_building.wait(io);
+        pages_building.waitTimeout(io, .{ .duration = .{ .raw = page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
+            // its client may give up before a longer wait ends, wasting the work
+            error.Timeout => {
+                try request.respond("the server is busy, try again shortly", .{
+                    .status = .service_unavailable,
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "text/plain" },
+                        .{ .name = "retry-after", .value = "5" },
+                    },
+                });
+                continue;
+            },
+            error.Canceled => |e| return e,
+        };
         defer pages_building.post(io);
         handleRequest(io, &request, allocator, host, stream.socket.address, err) catch |request_err| {
             serve_common.logError(io, err, "web ui request failed: {s}\n", .{@errorName(request_err)});
@@ -177,6 +190,8 @@ pub fn handleConnection(
 
 // requests handled at once. more would only share the cores, making each slower
 var pages_building: std.Io.Semaphore = .{ .permits = 8 };
+// how long a request waits for its turn before it's refused
+const page_wait = std.Io.Duration.fromSeconds(5);
 
 fn handleRequest(
     io: std.Io,
