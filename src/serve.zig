@@ -285,6 +285,10 @@ pub fn runLocal(
     try runnable.run(web_url);
 }
 
+// past this many connections the web listener refuses new ones, so an overload
+// is shed before it runs out of threads, memory or files
+const web_max_connections: u32 = 256;
+
 fn runWebListener(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -314,7 +318,7 @@ fn runWebListener(
         .allocator = allocator,
         .host = host,
         .err = err,
-    }, null, handle);
+    }, web_max_connections, handle);
 }
 
 // what a listener does with a port that is already taken
