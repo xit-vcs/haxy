@@ -85,6 +85,9 @@ pub fn runListener(
         max_connections: ?u32,
 
         fn run(self: @This()) void {
+            // refusals are logged at most once a minute
+            var refused: u32 = 0;
+            var next_refused_log = std.Io.Timestamp.now(self.io, .awake);
             while (true) {
                 const stream = self.net_server.accept(self.io) catch |accept_err| {
                     if (accept_err == error.Canceled) return;
@@ -97,8 +100,14 @@ pub fn runListener(
                 if (self.max_connections) |max| {
                     if (in_flight >= max) {
                         _ = active.count.fetchSub(1, .acq_rel);
-                        logError(self.io, self.err, "{s} connection limit reached: ip={f}\n", .{ self.name, stream.socket.address });
                         stream.close(self.io);
+                        refused += 1;
+                        const now = std.Io.Timestamp.now(self.io, .awake);
+                        if (now.compare(.gte, next_refused_log)) {
+                            logError(self.io, self.err, "{s} connection limit reached: refused {d} connections\n", .{ self.name, refused });
+                            refused = 0;
+                            next_refused_log = now.addDuration(.fromSeconds(60));
+                        }
                         continue;
                     }
                 }
