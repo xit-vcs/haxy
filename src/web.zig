@@ -160,6 +160,8 @@ pub fn handleConnection(
             .local => {},
         }
 
+        try pages_building.wait(io);
+        defer pages_building.post(io);
         handleRequest(io, &request, allocator, host, stream.socket.address, err) catch |request_err| {
             serve_common.logError(io, err, "web ui request failed: {s}\n", .{@errorName(request_err)});
             // best-effort 500. if handleRequest already started writing a
@@ -172,6 +174,9 @@ pub fn handleConnection(
         };
     }
 }
+
+// requests handled at once. more would only share the cores, making each slower
+var pages_building: std.Io.Semaphore = .{ .permits = 8 };
 
 fn handleRequest(
     io: std.Io,
