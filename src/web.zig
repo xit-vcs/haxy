@@ -58,6 +58,16 @@ const embeds = [_]Embed{
     .{ .path = "haxy.wasm", .content_type = "application/wasm", .body = @embedFile("haxy.wasm") },
 };
 
+// changes whenever any embed does, so a url carrying it can be cached for good.
+// hashing at comptime is too slow, so the listener sets it before serving
+var asset_version: [16]u8 = @splat('0');
+
+pub fn initAssetVersion() void {
+    var hasher = std.hash.Wyhash.init(0);
+    for (frontend.files ++ embeds) |embed| hasher.update(embed.body);
+    asset_version = std.fmt.hex(hasher.final());
+}
+
 // what a web request is served from: the multi-user server (admin repo +
 // login sessions) or a single local repo.
 pub const Host = union(evt.HostKind) {
@@ -160,7 +170,13 @@ pub fn handleConnection(
             .local => {},
         }
 
-        pages_building.waitTimeout(io, .{ .duration = .{ .raw = page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
+        // reading a POST body can overwrite the head, so its target is copied
+        const owned_target = if (request.head.method == .POST) try allocator.dupe(u8, request.head.target) else null;
+        defer if (owned_target) |target| allocator.free(target);
+        const target = owned_target orelse request.head.target;
+        // embeds are served from memory, so they skip the line
+        const queued = findEmbed(target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len]) == null;
+        if (queued) pages_building.waitTimeout(io, .{ .duration = .{ .raw = page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
             // its client may give up before a longer wait ends, wasting the work
             error.Timeout => {
                 try request.respond("the server is busy, try again shortly", .{
@@ -174,11 +190,7 @@ pub fn handleConnection(
             },
             error.Canceled => |e| return e,
         };
-        defer pages_building.post(io);
-        // reading a POST body can overwrite the head, so its target is copied
-        const owned_target = if (request.head.method == .POST) try allocator.dupe(u8, request.head.target) else null;
-        defer if (owned_target) |target| allocator.free(target);
-        const target = owned_target orelse request.head.target;
+        defer if (queued) pages_building.post(io);
         handleRequest(io, &request, target, allocator, host, stream.socket.address, err) catch |request_err| {
             serve_common.logError(io, err, "web ui request failed: {s} {s} {s}\n", .{ @errorName(request_err), @tagName(request.head.method), target });
             // best-effort 500. if handleRequest already started writing a
@@ -324,6 +336,11 @@ fn handleRequest(
 
     // embeds are matched before the pages so an embed's name never reads as a user
     if (findEmbed(path)) |embed| {
+        if (uri.query) |query| if (std.mem.startsWith(u8, query.percent_encoded, "v=") and std.mem.eql(u8, query.percent_encoded[2..], &asset_version))
+            return request.respond(embed.body, .{ .extra_headers = &.{
+                .{ .name = "content-type", .value = embed.content_type },
+                .{ .name = "cache-control", .value = "public, max-age=31536000, immutable" },
+            } });
         // the embeds change with every build, so the browser must revalidate
         // rather than heuristically cache them across server restarts. the tag
         // lets an unchanged embed answer with a 304 instead of its body.
@@ -3190,7 +3207,9 @@ fn renderPage(
     session_data: ui.Session.Data,
     json_only: bool,
 ) ![]const u8 {
-    const template = (findEmbed("/index.html") orelse return error.MissingIndexAsset).body;
+    const version_token = "{{{ HAXY_VERSION }}}";
+    const template = try std.mem.replaceOwned(u8, allocator, (findEmbed("/index.html") orelse return error.MissingIndexAsset).body, version_token, &asset_version);
+    defer allocator.free(template);
 
     var page_arena = std.heap.ArenaAllocator.init(allocator);
     defer page_arena.deinit();

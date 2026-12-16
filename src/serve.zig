@@ -313,6 +313,7 @@ fn runWebListener(
         }
     }.h;
 
+    web.initAssetVersion();
     serve_common.runListener(io, net_server, tasks, err, "web ui", Context{
         .io = io,
         .allocator = allocator,

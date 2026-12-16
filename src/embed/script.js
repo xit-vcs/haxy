@@ -1,5 +1,6 @@
 const grid = document.getElementById("grid");
 const pageJson = document.getElementById("page-data").textContent;
+const assetQuery = new URL(document.currentScript.src).search;
 
 let wasmInstance;
 const decoder = new TextDecoder();
@@ -342,7 +343,7 @@ document.addEventListener("change", (event) => {
     });
 });
 
-WebAssembly.instantiateStreaming(fetch("/haxy.wasm"), importObject).then(async (result) => {
+WebAssembly.instantiateStreaming(fetch("/haxy.wasm" + assetQuery), importObject).then(async (result) => {
     wasmInstance = result.instance;
 
     // wait for the @font-face to load before measuring cell width, otherwise
