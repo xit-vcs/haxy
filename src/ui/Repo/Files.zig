@@ -178,8 +178,9 @@ pub fn init(
     const state = rp.Repo(repo_kind, repo_opts).State(.read_only){ .core = &repo.core, .extra = .{ .moment = &moment } };
 
     var entries: std.ArrayList(Entry) = .empty;
+    // parallel to `entries`, null where a row has nothing to preload
+    var objects: std.ArrayList(?FileObject(repo_opts.hash)) = .empty;
     var capped = false;
-    var preloaded_bytes: usize = 0;
     var find_available = false;
 
     // stats exist for every commit with a snapshot, so they mark the history.
@@ -211,14 +212,15 @@ pub fn init(
         var found = false;
         for (results.matches) |match| {
             if (selected) |sf| found = found or std.mem.eql(u8, sf, match.path);
-            try entries.append(aa, try fileEntry(repo_kind, repo_opts, state, io, gpa, aa, "", match.path, &match.oid, null, selected, line, &preloaded_bytes));
+            try appendFile(repo_kind, repo_opts, state, io, gpa, aa, &entries, &objects, match.path, &match.oid, null);
         }
         // the cap can cut off the row the url names, so bring it back
         if (capped and !found) {
             if (selected) |sf| if (try fnd.get(repo_opts, files, aa, sf)) |*oid| {
-                try entries.append(aa, try fileEntry(repo_kind, repo_opts, state, io, gpa, aa, "", sf, oid, null, selected, line, &preloaded_bytes));
+                try appendFile(repo_kind, repo_opts, state, io, gpa, aa, &entries, &objects, sf, oid, null);
             };
         }
+        try preload(repo_kind, repo_opts, state, io, gpa, aa, "", entries.items, objects.items, selected, true, line);
         if (line_history_oid) |*oid| try loadLineHistory(repo_opts, state, io, gpa, aa, oid, path, entries.items, path);
         return .{
             .handle = try handle.dupe(aa),
@@ -254,9 +256,7 @@ pub fn init(
 
     // tree objects store their entries in name order, so the listing is
     // already sorted. group directories before files, keeping that order
-    // within each group, and dupe into the page arena. file contents are read
-    // here (into the page arena) so the detail pane can show them without
-    // another lookup.
+    // within each group, and dupe into the page arena.
     try entries.ensureTotalCapacity(aa, @min(tree_dir.entries.count(), max_list_entries));
     for ([_]bool{ true, false }) |want_dir| {
         for (tree_dir.entries.keys(), tree_dir.entries.values()) |name, tree_entry| {
@@ -267,6 +267,7 @@ pub fn init(
                     continue;
                 }
                 try entries.append(aa, .{ .name = try aa.dupe(u8, name), .is_dir = true });
+                try objects.append(aa, null);
             } else {
                 // the rows the route and the default selection need are exempt
                 // from the cap, so a url naming a file always gets its row.
@@ -275,10 +276,11 @@ pub fn init(
                     capped = true;
                     continue;
                 }
-                try entries.append(aa, try fileEntry(repo_kind, repo_opts, state, io, gpa, aa, dir, name, &tree_entry.oid, tree_entry.mode, selected_file, line, &preloaded_bytes));
+                try appendFile(repo_kind, repo_opts, state, io, gpa, aa, &entries, &objects, name, &tree_entry.oid, tree_entry.mode);
             }
         }
     }
+    try preload(repo_kind, repo_opts, state, io, gpa, aa, dir, entries.items, objects.items, selected_file, false, line);
     if (comptime repo_kind == .xit) if (line_history_oid) |*oid| {
         try loadLineHistory(repo_opts, state, io, gpa, aa, oid, path, entries.items, selected_file orelse return error.NotFound);
     };
@@ -372,10 +374,50 @@ fn lineLabel(aa: std.mem.Allocator, message: []const u8) ![]const u8 {
     return std.mem.trimEnd(u8, label.items, " ");
 }
 
-// build one file's row, reading its content window when the preload budget (or
-// the route) calls for it. only the route's selected file paginates; the rest
-// show their first window, for the in-page detail when selected.
-fn fileEntry(
+// a file row's object, kept so the preload pass can read the rows it picks.
+fn FileObject(comptime hash_kind: xit.hash.HashKind) type {
+    return struct {
+        oid: [xit.hash.byteLen(hash_kind)]u8,
+        // null for a search result, which the index only holds files for
+        mode: ?xit.fs.Mode,
+        // null for a gitlink, which has no object to read
+        size: ?u64,
+    };
+}
+
+// append one file's row, unloaded, with its object for the preload pass.
+fn appendFile(
+    comptime repo_kind: rp.RepoKind,
+    comptime repo_opts: rp.RepoOpts(repo_kind),
+    state: rp.Repo(repo_kind, repo_opts).State(.read_only),
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    aa: std.mem.Allocator,
+    entries: *std.ArrayList(Entry),
+    objects: *std.ArrayList(?FileObject(repo_opts.hash)),
+    name: []const u8,
+    oid: *const [xit.hash.byteLen(repo_opts.hash)]u8,
+    mode: ?xit.fs.Mode,
+) !void {
+    var entry: Entry = .{ .name = try aa.dupe(u8, name), .is_dir = false };
+    const is_gitlink = if (mode) |m| m.content.object_type == .gitlink else false;
+    // an unreadable object never loads
+    const object: ?FileObject(repo_opts.hash) = if (is_gitlink) .{ .oid = oid.*, .mode = mode, .size = null } else object: {
+        const oid_hex = std.fmt.bytesToHex(oid, .lower);
+        var reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, gpa, &oid_hex) catch break :object null;
+        defer reader.deinit();
+        entry.is_large = reader.header().size > torrent.large_file_size;
+        break :object .{ .oid = oid.*, .mode = mode, .size = reader.header().size };
+    };
+    try entries.append(aa, entry);
+    try objects.append(aa, object);
+}
+
+// read the content windows of the default selection and of the rows around
+// it, nearest first, within the preload budget, so moving the selection a row
+// likely shows a file without a reload. only the route's selected file
+// paginates; the rest show their first window.
+fn preload(
     comptime repo_kind: rp.RepoKind,
     comptime repo_opts: rp.RepoOpts(repo_kind),
     state: rp.Repo(repo_kind, repo_opts).State(.read_only),
@@ -383,33 +425,52 @@ fn fileEntry(
     gpa: std.mem.Allocator,
     aa: std.mem.Allocator,
     dir: []const u8,
-    name: []const u8,
-    oid: *const [xit.hash.byteLen(repo_opts.hash)]u8,
-    // null for a search result, which the index only holds files for
-    mode: ?xit.fs.Mode,
+    entries: []Entry,
+    objects: []const ?FileObject(repo_opts.hash),
     selected_file: ?[]const u8,
+    is_search: bool,
     line: usize,
-    preloaded_bytes: *usize,
-) !Entry {
-    var entry: Entry = .{ .name = try aa.dupe(u8, name), .is_dir = false };
-    const is_selected = if (selected_file) |sf| std.mem.eql(u8, sf, name) else false;
-    const force_load = is_selected or isReadme(name);
-    const is_gitlink = if (mode) |m| m.content.object_type == .gitlink else false;
-    if (!is_gitlink) {
-        const oid_hex = std.fmt.bytesToHex(oid, .lower);
-        var reader = obj.ObjectReader(repo_kind, repo_opts).init(state, io, gpa, &oid_hex) catch return entry;
-        defer reader.deinit();
-        entry.is_large = reader.header().size > torrent.large_file_size;
-        // avoid reading unselected files larger than the remaining preload budget.
-        if (!force_load and reader.header().size > max_preloaded_bytes -| preloaded_bytes.*) return entry;
+) !void {
+    if (entries.len == 0) return;
+    const anchor = defaultIndex(entries, selected_file, is_search) orelse 0;
+    var preloaded_bytes: usize = 0;
+    // the default selection always loads, since it shows first
+    if (objects[anchor]) |*object| {
+        const is_selected = if (selected_file) |sf| std.mem.eql(u8, sf, entries[anchor].name) else false;
+        // the url's `line` is 1-based (0 = unset); the window index is 0-based.
+        const window_start = if (is_selected) line -| 1 else 0;
+        try loadFile(repo_kind, repo_opts, state, io, gpa, aa, dir, &entries[anchor], object, window_start, &preloaded_bytes);
     }
-    // the README always loads because it's the default selection.
-    if (!force_load and preloaded_bytes.* >= max_preloaded_bytes) return entry;
+    var distance: usize = 1;
+    while (distance <= anchor or anchor + distance < entries.len) : (distance += 1) {
+        // a row before the first wraps past the end
+        for ([_]usize{ anchor + distance, anchor -% distance }) |i| {
+            if (i >= entries.len) continue;
+            if (preloaded_bytes >= max_preloaded_bytes) return;
+            const object = &(objects[i] orelse continue);
+            // skip files larger than the remaining budget
+            if (object.size) |size| if (size > max_preloaded_bytes - preloaded_bytes) continue;
+            try loadFile(repo_kind, repo_opts, state, io, gpa, aa, dir, &entries[i], object, 0, &preloaded_bytes);
+        }
+    }
+}
 
-    const file_path = try childDir(aa, dir, name);
-    // the url's `line` is 1-based (0 = unset); the window index is 0-based.
-    const window_start = if (is_selected) line -| 1 else 0;
-    const content = readFileContent(repo_kind, repo_opts, state, io, gpa, aa, file_path, oid, mode, window_start) catch
+// read one file's content window from `window_start` into its row.
+fn loadFile(
+    comptime repo_kind: rp.RepoKind,
+    comptime repo_opts: rp.RepoOpts(repo_kind),
+    state: rp.Repo(repo_kind, repo_opts).State(.read_only),
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    aa: std.mem.Allocator,
+    dir: []const u8,
+    entry: *Entry,
+    object: *const FileObject(repo_opts.hash),
+    window_start: usize,
+    preloaded_bytes: *usize,
+) !void {
+    const file_path = try childDir(aa, dir, entry.name);
+    const content = readFileContent(repo_kind, repo_opts, state, io, gpa, aa, file_path, &object.oid, object.mode, window_start) catch
         FileContent{ .lines = &.{} };
     var line_bytes: usize = 0;
     for (content.lines) |l| line_bytes += l.len;
@@ -419,7 +480,6 @@ fn fileEntry(
     entry.window_start = window_start;
     entry.has_more = content.has_more;
     entry.loaded = true;
-    return entry;
 }
 
 const FileContent = struct {
@@ -585,7 +645,7 @@ pub const View = struct {
                 var sel: usize = 0;
                 if (list_box.children.count() > 0) {
                     const base: usize = if (data.dir.len != 0) 1 else 0;
-                    const entry_idx = selectedFileIndex(data) orelse if (data.find == null) readmeIndex(data.entries) else null;
+                    const entry_idx = defaultIndex(data.entries, data.selected_file, data.find != null);
                     sel = if (entry_idx) |i| i + base else 0;
                     list_box.getFocus().child_id = list_box.children.keys()[sel];
                     shows_file = sel >= base and sel - base < data.entries.len and !data.entries[sel - base].is_dir;
@@ -1275,13 +1335,13 @@ fn isReadme(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "README") or std.ascii.eqlIgnoreCase(name, "README.md");
 }
 
-// the index of the entry the route named (data.selected_file), or null if none.
-fn selectedFileIndex(data: *const Self) ?usize {
-    const name = data.selected_file orelse return null;
-    for (data.entries, 0..) |entry, i| {
+// the index of the entry the listing starts selected: the file the route named,
+// else a README outside search results, else null for the first row.
+fn defaultIndex(entries: []const Entry, selected_file: ?[]const u8, is_search: bool) ?usize {
+    if (selected_file) |name| for (entries, 0..) |entry, i| {
         if (!entry.is_dir and std.mem.eql(u8, entry.name, name)) return i;
-    }
-    return null;
+    };
+    return if (is_search) null else readmeIndex(entries);
 }
 
 // an "a:" link to the files route at `path`, pinned to the listing's ref, so
