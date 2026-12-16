@@ -177,7 +177,15 @@ pub fn handleConnection(
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
         // embeds are served from memory, so they skip the line
         const queued = findEmbed(path) == null;
-        const pinned = std.mem.indexOf(u8, path, "/object:") != null;
+        // only anonymous visitors to the server use the pinned lane, since crawlers have no session
+        const pinned = std.mem.indexOf(u8, path, "/object:") != null and switch (host) {
+            .server => |server| blk: {
+                const token = getCookieValue(&request, cookie_name) orelse break :blk true;
+                var user_id: [evt.event_id_size]u8 = undefined;
+                break :blk !server.session_store.lookup(token, &user_id);
+            },
+            .local => false,
+        };
         const lane = if (pinned) &pinned_building else &pages_building;
         // a pinned page is refused at once when its lane is full, freeing the connection
         if (queued) lane.waitTimeout(io, .{ .duration = .{ .raw = if (pinned) .zero else page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
