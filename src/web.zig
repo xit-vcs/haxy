@@ -174,9 +174,13 @@ pub fn handleConnection(
         const owned_target = if (request.head.method == .POST) try allocator.dupe(u8, request.head.target) else null;
         defer if (owned_target) |target| allocator.free(target);
         const target = owned_target orelse request.head.target;
+        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
         // embeds are served from memory, so they skip the line
-        const queued = findEmbed(target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len]) == null;
-        if (queued) pages_building.waitTimeout(io, .{ .duration = .{ .raw = page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
+        const queued = findEmbed(path) == null;
+        const pinned = std.mem.indexOf(u8, path, "/object:") != null;
+        const lane = if (pinned) &pinned_building else &pages_building;
+        // a pinned page is refused at once when its lane is full, freeing the connection
+        if (queued) lane.waitTimeout(io, .{ .duration = .{ .raw = if (pinned) .zero else page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
             // its client may give up before a longer wait ends, wasting the work
             error.Timeout => {
                 try request.respond("the server is busy, try again shortly", .{
@@ -190,7 +194,7 @@ pub fn handleConnection(
             },
             error.Canceled => |e| return e,
         };
-        defer if (queued) pages_building.post(io);
+        defer if (queued) lane.post(io);
         handleRequest(io, &request, target, allocator, host, stream.socket.address, err) catch |request_err| {
             serve_common.logError(io, err, "web ui request failed: {s} {s} {s}\n", .{ @errorName(request_err), @tagName(request.head.method), target });
             // best-effort 500. if handleRequest already started writing a
@@ -204,8 +208,10 @@ pub fn handleConnection(
     }
 }
 
-// requests handled at once. more would only share the cores, making each slower
-var pages_building: std.Io.Semaphore = .{ .permits = 8 };
+// requests handled at once. more would only share the cores, making each slower.
+// pages pinned to a commit get their own small lane, since crawlers flood them
+var pages_building: std.Io.Semaphore = .{ .permits = 6 };
+var pinned_building: std.Io.Semaphore = .{ .permits = 2 };
 // how long a request waits for its turn before it's refused
 const page_wait = std.Io.Duration.fromSeconds(5);
 
