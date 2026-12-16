@@ -287,7 +287,7 @@ pub fn runLocal(
 
 // past this many connections the web listener refuses new ones, so an overload
 // is shed before it runs out of threads, memory or files
-const web_max_connections: u32 = 256;
+const web_max_connections: u32 = 64;
 
 fn runWebListener(
     io: std.Io,
