@@ -175,8 +175,12 @@ pub fn handleConnection(
             error.Canceled => |e| return e,
         };
         defer pages_building.post(io);
-        handleRequest(io, &request, allocator, host, stream.socket.address, err) catch |request_err| {
-            serve_common.logError(io, err, "web ui request failed: {s}\n", .{@errorName(request_err)});
+        // reading a POST body can overwrite the head, so its target is copied
+        const owned_target = if (request.head.method == .POST) try allocator.dupe(u8, request.head.target) else null;
+        defer if (owned_target) |target| allocator.free(target);
+        const target = owned_target orelse request.head.target;
+        handleRequest(io, &request, target, allocator, host, stream.socket.address, err) catch |request_err| {
+            serve_common.logError(io, err, "web ui request failed: {s} {s} {s}\n", .{ @errorName(request_err), @tagName(request.head.method), target });
             // best-effort 500. if handleRequest already started writing a
             // response before throwing, this respond may fail too, but at
             // that point the connection is unrecoverable anyway.
@@ -196,6 +200,7 @@ const page_wait = std.Io.Duration.fromSeconds(5);
 fn handleRequest(
     io: std.Io,
     request: *std.http.Server.Request,
+    target: []const u8,
     allocator: std.mem.Allocator,
     host: Host,
     // the connection's peer
@@ -203,9 +208,7 @@ fn handleRequest(
     error_writer: *std.Io.Writer,
 ) !void {
     const method = request.head.method;
-    const owned_target = if (method == .POST) try allocator.dupe(u8, request.head.target) else null;
-    defer if (owned_target) |target| allocator.free(target);
-    const uri = try std.Uri.parseAfterScheme("", owned_target orelse request.head.target);
+    const uri = try std.Uri.parseAfterScheme("", target);
     const path = uri.path.percent_encoded;
 
     // POST routes can be scoped by any page, so they can redirect using
