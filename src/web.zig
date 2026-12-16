@@ -219,7 +219,7 @@ pub fn handleConnection(
 // requests handled at once. more would only share the cores, making each slower.
 // pages pinned to a commit get their own small lane, since crawlers flood them
 var pages_building: std.Io.Semaphore = .{ .permits = 6 };
-var pinned_building: std.Io.Semaphore = .{ .permits = 2 };
+var pinned_building: std.Io.Semaphore = .{ .permits = 4 };
 // how long a request waits for its turn before it's refused
 const page_wait = std.Io.Duration.fromSeconds(5);
 
