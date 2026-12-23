@@ -75,6 +75,13 @@ pub fn init(arena: *std.heap.ArenaAllocator, session: *ui.Session, route: ui.Rou
     switch (any_fork) {
         inline else => |*fork_repo| {
             const repo_opts = fork_repo.self_repo_opts;
+            const requested_oid: []const u8 = switch (route) {
+                .fork_files => |*f| f.oid.slice(),
+                .fork_commits => |*c| c.oid.slice(),
+                .fork_diff => |*d| d.oid.slice(),
+                else => "",
+            };
+            if (requested_oid.len != 0) try Commits.checkLogin(.xit, repo_opts, session, fork_repo, io, gpa, requested_oid);
             const fork_moment = try evt.currentMoment(repo_opts, fork_repo);
             const retained_patch = (try evt.Patch.readById(evt.EventDB(repo_opts.hash), repo_opts.hash, fork_moment, arena, &id)) orelse return error.NotFound;
             const fork_oid = (try fork_repo.readRef(io, fork.ref)) orelse return error.NotFound;

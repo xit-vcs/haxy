@@ -465,6 +465,7 @@ fn handleRequest(
                 session_data.current_page = .not_found;
                 break :blk try renderPage(io, allocator, host, session_token, session_data, wants_json);
             },
+            error.LoginRequired => return respondOlderCommit(request),
             else => |e| return e,
         };
         defer allocator.free(body);
@@ -723,6 +724,13 @@ fn respondLoginRequired(request: *std.http.Server.Request) !void {
         .status = .forbidden,
         .keep_alive = false,
         .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }},
+    });
+}
+
+fn respondOlderCommit(request: *std.http.Server.Request) !void {
+    try request.respond("<!doctype html><p><a href=\"/home/user\">log in</a> to view older commits</p>", .{
+        .status = .forbidden,
+        .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
     });
 }
 
@@ -1744,7 +1752,13 @@ fn serveRaw(
             var any_repo = try rp.AnyRepo(repo_kind, .{}).open(io, allocator, source.localInitOpts());
             defer any_repo.deinit(io, allocator);
             switch (any_repo) {
-                inline else => |*repo| try sendRaw(repo_kind, repo.self_repo_opts, io, request, allocator, repo, raw),
+                inline else => |*repo| {
+                    // the same rule as the pages
+                    if (host == .server and raw.ref_or_oid == .object and requestUserId(request, host.server.session_store) == null) {
+                        if (!try ui.Repo.Commits.isRecent(repo_kind, repo.self_repo_opts, repo, io, allocator, raw.value)) return respondOlderCommit(request);
+                    }
+                    try sendRaw(repo_kind, repo.self_repo_opts, io, request, allocator, repo, raw);
+                },
             }
         },
     }

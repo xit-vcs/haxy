@@ -317,6 +317,7 @@ pub fn init(
                     defer any_repo.deinit(io, gpa);
                     switch (any_repo) {
                         inline else => |*opened| {
+                            if (requested_ref_or_oid == .object) try Commits.checkLogin(repo_kind, opened.self_repo_opts, session, opened, io, gpa, requested_ref_value);
                             // before any tab copies the handle
                             if (repo_kind == .xit and session.data.host_kind == .server) handle.torrent = try torrent.available(opened.self_repo_opts, opened, io);
                             // local mode: bring the event db up to date with the events branch

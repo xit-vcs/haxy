@@ -285,6 +285,43 @@ pub fn init(
     };
 }
 
+// crawlers walk the whole history, so logged-out web visitors only get its newest commits
+pub fn checkLogin(
+    comptime repo_kind: rp.RepoKind,
+    comptime repo_opts: rp.RepoOpts(repo_kind),
+    session: *const ui.Session,
+    repo: *rp.Repo(repo_kind, repo_opts),
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    oid: []const u8,
+) !void {
+    if (session.is_terminal or session.data.host_kind == .local or session.data.user_id != null) return;
+    if (!try isRecent(repo_kind, repo_opts, repo, io, gpa, oid)) return error.LoginRequired;
+}
+
+// whether a commit is about as deep as the first page of the default branch's log.
+// one on another branch may pass too.
+pub fn isRecent(
+    comptime repo_kind: rp.RepoKind,
+    comptime repo_opts: rp.RepoOpts(repo_kind),
+    repo: *rp.Repo(repo_kind, repo_opts),
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    oid: []const u8,
+) !bool {
+    // only xit repos have commit stats, and a server has no others
+    if (comptime repo_kind != .xit) return true;
+    evt.PatchRev.validateOid(repo_opts.hash, oid) catch return false;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const Resolved = ui.ResolvedRefOrOid(repo_kind, repo_opts);
+    const head = (try Resolved.init(repo, io, arena.allocator(), null, "")) orelse return false;
+    var moment = try repo.core.latestMoment();
+    const head_stats = (try xit.patch.readCommitStats(repo_opts, &moment, &head.oid)) orelse return false;
+    const stats = (try xit.patch.readCommitStats(repo_opts, &moment, oid[0..Resolved.hex_len])) orelse return false;
+    return stats.first_parent_depth + page_size > head_stats.first_parent_depth;
+}
+
 // one commit's row: its message, author and stats.
 fn commitEntry(
     comptime repo_kind: rp.RepoKind,
