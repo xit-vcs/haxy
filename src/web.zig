@@ -727,8 +727,9 @@ fn respondLoginRequired(request: *std.http.Server.Request) !void {
     });
 }
 
+// a small static page, since crawlers get it constantly
 fn respondOlderCommit(request: *std.http.Server.Request) !void {
-    try request.respond("<!doctype html><p><a href=\"/home/user\">log in</a> to view older commits</p>", .{
+    try request.respond(@embedFile("embed/login-required.html"), .{
         .status = .forbidden,
         .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
     });
