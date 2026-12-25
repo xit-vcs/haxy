@@ -175,8 +175,6 @@ pub fn handleConnection(
         defer if (owned_target) |target| allocator.free(target);
         const target = owned_target orelse request.head.target;
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
-        // embeds are served from memory, so they skip the line
-        const queued = findEmbed(path) == null;
         // only anonymous visitors to the server use the pinned lane, since crawlers have no session
         const pinned = std.mem.indexOf(u8, path, "/object:") != null and switch (host) {
             .server => |server| blk: {
@@ -186,23 +184,25 @@ pub fn handleConnection(
             },
             .local => false,
         };
-        const lane = if (pinned) &pinned_building else &pages_building;
-        // a pinned page is refused at once when its lane is full, freeing the connection
-        if (queued) lane.waitTimeout(io, .{ .duration = .{ .raw = if (pinned) .zero else page_wait, .clock = .awake } }) catch |wait_err| switch (wait_err) {
+        const lane_maybe: ?*std.Io.Semaphore = if (findEmbed(path) != null)
+            // embeds are served from memory, so they skip the line
+            null
+        else if (isDownload(path))
+            &downloads_building
+        else if (pinned)
+            &pinned_building
+        else
+            &pages_building;
+        // only the pages lane is waited for. the others refuse at once when full, freeing the connection
+        if (lane_maybe) |lane| lane.waitTimeout(io, .{ .duration = .{ .raw = if (lane == &pages_building) page_wait else .zero, .clock = .awake } }) catch |wait_err| switch (wait_err) {
             // its client may give up before a longer wait ends, wasting the work
             error.Timeout => {
-                try request.respond("the server is busy, try again shortly", .{
-                    .status = .service_unavailable,
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "text/plain" },
-                        .{ .name = "retry-after", .value = "5" },
-                    },
-                });
+                try respondBusy(&request);
                 continue;
             },
             error.Canceled => |e| return e,
         };
-        defer if (queued) lane.post(io);
+        defer if (lane_maybe) |lane| lane.post(io);
         handleRequest(io, &request, target, allocator, host, stream.socket.address, err) catch |request_err| {
             serve_common.logError(io, err, "web ui request failed: {s} {s} {s}\n", .{ @errorName(request_err), @tagName(request.head.method), target });
             // best-effort 500. if handleRequest already started writing a
@@ -220,8 +220,28 @@ pub fn handleConnection(
 // pages pinned to a commit get their own small lane, since crawlers flood them
 var pages_building: std.Io.Semaphore = .{ .permits = 6 };
 var pinned_building: std.Io.Semaphore = .{ .permits = 4 };
+// a download holds its place for as long as its client takes, but mostly waits
+// on the network, so many run at once
+var downloads_building: std.Io.Semaphore = .{ .permits = 64 };
 // how long a request waits for its turn before it's refused
 const page_wait = std.Io.Duration.fromSeconds(5);
+
+// a file for an hf client or from a web seed, or a tar.gz, whose builds have a lower limit too
+fn isDownload(path: []const u8) bool {
+    if (hubRequest(.{ .scheme = "", .path = .{ .percent_encoded = path } })) |hub| return hub.kind == .resolve or hub.kind == .xet;
+    if (torrentRequest(path)) |torrent_request| return torrent_request.file != null;
+    return ui.RoutablePage.fromTarUrl(path) != null;
+}
+
+fn respondBusy(request: *std.http.Server.Request) !void {
+    try request.respond("the server is busy, try again shortly", .{
+        .status = .service_unavailable,
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/plain" },
+            .{ .name = "retry-after", .value = "5" },
+        },
+    });
+}
 
 fn handleRequest(
     io: std.Io,
@@ -1825,6 +1845,12 @@ fn torrentRequest(path: []const u8) ?TorrentRequest {
     return .{ .base = base, .file = .{ .commit = commit, .path = segments.rest() } };
 }
 
+// count a download of a repo towards its owner's popularity
+fn countFetch(io: std.Io, allocator: std.mem.Allocator, users_path: []const u8, repo_path: []const u8, client_address: ?std.Io.net.IpAddress) void {
+    const location = evt.parseRepoPath(users_path, repo_path) orelse return;
+    popularity.count(io, allocator, users_path, location, client_address orelse return);
+}
+
 // a branch or tag of a repo the requester may read
 fn serveTar(
     io: std.Io,
@@ -1845,17 +1871,13 @@ fn serveTar(
     const client_address = serve_http.clientAddress(peer, getHeader(request, "x-forwarded-for"));
     switch (any_repo) {
         inline else => |*repo| if (try sendTar(repo.self_repo_opts, io, request, allocator, repo, tar, identity.name)) {
-            // downloading the archive counts as a fetch
-            if (evt.parseRepoPath(host.server.users_path, request_repo.source.path)) |location| {
-                if (client_address) |address| popularity.count(io, allocator, host.server.users_path, location, address);
-            }
+            countFetch(io, allocator, host.server.users_path, request_repo.source.path, client_address);
         },
     }
 }
 
 // compressing a tree takes a core, so few archives are built at once
-const max_archives_building = 2;
-var archives_building: std.atomic.Value(u32) = .init(0);
+var archives_building: std.Io.Semaphore = .{ .permits = 2 };
 
 // respond with the tar.gz of a branch or tag, reporting whether it was sent
 fn sendTar(
@@ -1895,18 +1917,14 @@ fn sendTar(
     const root = try aa.print("{s}-{s}", .{ name, ref_name });
     const disposition = try aa.print("attachment; filename*=UTF-8''{s}.tar.gz", .{try ui.urlEncodeRef(aa, root)});
 
-    const building = archives_building.fetchAdd(1, .monotonic);
-    defer _ = archives_building.fetchSub(1, .monotonic);
-    if (building >= max_archives_building) {
-        try request.respond("the server is building other archives, try again shortly", .{
-            .status = .service_unavailable,
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = "text/plain" },
-                .{ .name = "retry-after", .value = "5" },
-            },
-        });
-        return false;
-    }
+    archives_building.waitTimeout(io, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => {
+            try respondBusy(request);
+            return false;
+        },
+        error.Canceled => |e| return e,
+    };
+    defer archives_building.post(io);
 
     var send_buf: [64 * 1024]u8 = undefined;
     var body = try request.respondStreaming(&send_buf, .{ .respond_options = .{ .extra_headers = &.{
@@ -1944,10 +1962,7 @@ fn serveTorrent(
         inline else => |*repo| if (torrent_request.file) |file| {
             try sendSeedFile(repo.self_repo_opts, io, request, allocator, repo, file.commit, file.path);
         } else if (try sendMetainfo(repo.self_repo_opts, io, request, allocator, repo, identity, host.server.web_url)) {
-            // adding the torrent counts as a fetch
-            if (evt.parseRepoPath(host.server.users_path, request_repo.source.path)) |location| {
-                if (client_address) |address| popularity.count(io, allocator, host.server.users_path, location, address);
-            }
+            countFetch(io, allocator, host.server.users_path, request_repo.source.path, client_address);
         },
     }
 }
@@ -2122,9 +2137,8 @@ fn serveHub(
     const request_repo = (try requestRepoSource(io, allocator, host, base)) orelse return respondHubNotFound(request, "RepoNotFound");
     defer request_repo.deinit(allocator);
     // a client downloading the whole repo lists every file first, which counts as a fetch
-    if (hub.kind == .tree and hub.recursive and hub.path.len == 0) if (evt.parseRepoPath(host.server.users_path, request_repo.source.path)) |location| {
-        if (serve_http.clientAddress(peer, getHeader(request, "x-forwarded-for"))) |address| popularity.count(io, allocator, host.server.users_path, location, address);
-    };
+    if (hub.kind == .tree and hub.recursive and hub.path.len == 0)
+        countFetch(io, allocator, host.server.users_path, request_repo.source.path, serve_http.clientAddress(peer, getHeader(request, "x-forwarded-for")));
     // a server's repos are all xit repos
     var any_repo = try rp.AnyRepo(.xit, .{}).open(io, allocator, request_repo.source.localInitOpts());
     defer any_repo.deinit(io, allocator);

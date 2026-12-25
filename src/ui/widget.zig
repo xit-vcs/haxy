@@ -2388,11 +2388,11 @@ pub const CopyableText = struct {
         return &self.box.children.values()[index].widget.text_box;
     }
 
-    // the child after the text input, there when any choice has a download
+    // the last child, there when any choice has a download
     fn downloadButton(self: *CopyableText) ?*wgt.Box(Widget).Child {
+        if (self.download_width == 0) return null;
         const children = self.box.children.values();
-        const index = (if (self.choices.len > 1) self.choices.len else 0) + 1;
-        return if (index < children.len) &children[index] else null;
+        return &children[children.len - 1];
     }
 
     fn maxWidth(choices: []const Choice) usize {

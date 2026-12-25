@@ -63,23 +63,22 @@ fn writeTree(
         else => return error.ObjectInvalid,
     };
     for (tree.entries.keys(), tree.entries.values()) |name, *tree_entry| {
-        const path = if (prefix.len == 0) try allocator.dupe(u8, name) else try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, name });
+        const path = if (prefix.len == 0) try allocator.dupe(u8, name) else try allocator.print("{s}/{s}", .{ prefix, name });
         defer allocator.free(path);
         const entry_oid = std.fmt.bytesToHex(tree_entry.oid, .lower);
         switch (tree_entry.mode.content.object_type) {
             .tree => try writeTree(repo_opts, state, io, allocator, tar, path, &entry_oid, mtime, depth + 1),
-            .regular_file => {
+            .regular_file, .symbolic_link => |kind| {
                 var reader = try obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &entry_oid);
                 defer reader.deinit();
-                const executable = tree_entry.mode.content.unix_permission & 0o100 != 0;
-                try tar.writeFileStream(path, reader.header().size, &reader.interface, .{ .mode = if (executable) 0o755 else 0o644, .mtime = mtime });
-            },
-            .symbolic_link => {
-                var reader = try obj.ObjectReader(.xit, repo_opts).init(state, io, allocator, &entry_oid);
-                defer reader.deinit();
+                const size = reader.header().size;
+                if (kind == .regular_file) {
+                    const executable = tree_entry.mode.content.unix_permission & 0o100 != 0;
+                    try tar.writeFileStream(path, size, &reader.interface, .{ .mode = if (executable) 0o755 else 0o644, .mtime = mtime });
+                    continue;
+                }
                 // a symlink's blob is its target
                 var target_buffer: [4096]u8 = undefined;
-                const size = reader.header().size;
                 if (size > target_buffer.len) return error.NameTooLong;
                 const target = target_buffer[0..@intCast(size)];
                 try reader.interface.readSliceAll(target);
