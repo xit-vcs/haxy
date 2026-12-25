@@ -2157,14 +2157,22 @@ pub const CopyableText = struct {
         bottom_label: []const u8 = "",
         // whether the text is cut off at the other choices' width instead of widening the widget
         clipped: bool = false,
-        // a raw link the download button right of the text follows
-        download_link: ?[]const u8 = null,
+        // the download button right of the text
+        download: ?Download = null,
+    };
+
+    pub const Download = struct {
+        label: []const u8,
+        // the raw link the button follows
+        link: []const u8,
     };
 
     box: wgt.Box(Widget),
     session: *ui.Session,
     choices: []Choice,
     selected: usize = 0,
+    // zero when no choice has a download
+    download_width: usize,
 
     pub fn init(allocator: std.mem.Allocator, session: *ui.Session, choices: []const Choice, initial: usize) !CopyableText {
         if (choices.len == 0) return error.MissingCopyableText;
@@ -2201,18 +2209,21 @@ pub const CopyableText = struct {
             try box.children.put(allocator, text_input.getFocus().id, .{ .widget = .{ .text_input = text_input }, .rect = null, .min_size = null, .flex = .shrink });
         }
 
-        // the text input shrinks to make room, so the widget keeps its width
-        const has_download = for (choices) |choice| {
-            if (choice.download_link != null) break true;
-        } else false;
-        if (has_download) {
-            var download = try wgt.TextBox.init(allocator, "↓", .{ .border = .single, .round_corners = true, .wrap_kind = .none });
+        // the text input takes this space when the selected choice has no download
+        var download_width: usize = 0;
+        for (choices) |choice| {
+            // rounded up to odd so the arrow can be centered
+            if (choice.download) |download| download_width = @max(download_width, (download.label.len + 2) | 1);
+        }
+        if (download_width > 0) {
+            const text = try session.page_arena.allocator().print("{s:>[1]}↓", .{ "", (download_width - 3) / 2 });
+            var download = try wgt.TextBox.init(allocator, text, .{ .border = .single, .round_corners = true, .wrap_kind = .none });
             errdefer download.deinit(allocator);
             download.getFocus().mode = .all;
-            try box.children.put(allocator, download.getFocus().id, .{ .widget = .{ .text_box = download }, .rect = null, .min_size = .{ .width = 3, .height = 3 } });
+            try box.children.put(allocator, download.getFocus().id, .{ .widget = .{ .text_box = download }, .rect = null, .min_size = .{ .width = download_width, .height = 3 } });
         }
 
-        return .{ .box = box, .session = session, .choices = owned_choices, .selected = initial };
+        return .{ .box = box, .session = session, .choices = owned_choices, .selected = initial, .download_width = download_width };
     }
 
     pub fn initClone(allocator: std.mem.Allocator, session: *ui.Session, handle: ui.RepoHandle, tar_url: ?[]const u8) !?CopyableText {
@@ -2222,15 +2233,15 @@ pub const CopyableText = struct {
         switch (handle.location) {
             .repo => |identity| {
                 // the web serves the tar.gz, so the ssh choice of a private repo offers it too
-                const download_link = if (tar_url) |tar| try aa.print(ui.raw_link_prefix ++ "{s}", .{tar}) else null;
+                const tar_download: ?Download = if (tar_url) |tar| .{ .label = "tar.gz", .link = try aa.print(ui.raw_link_prefix ++ "{s}", .{tar}) } else null;
                 if (session.data.git_ssh_url) |ssh_url| {
                     const url = try aa.print("{s}/{s}", .{ ssh_url, identity });
                     choices[count] = .{
                         .selector = "ssh",
                         .text = url,
                         .copyable_text = try aa.print("{s}git clone {s}", .{ session.data.git_ssh_prefix, url }),
-                        .label = " clone ",
-                        .download_link = download_link,
+                        .label = " clone with git ",
+                        .download = tar_download,
                     };
                     count += 1;
                 }
@@ -2241,8 +2252,8 @@ pub const CopyableText = struct {
                         .selector = "http",
                         .text = url,
                         .copyable_text = try aa.print("git clone {s}", .{url}),
-                        .label = " clone ",
-                        .download_link = download_link,
+                        .label = " clone with git ",
+                        .download = tar_download,
                     };
                     count += 1;
                     // the hf client, which reads public repos, names one owner/name.
@@ -2255,6 +2266,7 @@ pub const CopyableText = struct {
                         .text = try aa.print("HF_ENDPOINT={s} hf download {s} --local-dir {s}", .{ base, repo, std.Io.Dir.path.basename(repo) }),
                         .label = " download with hf ",
                         .clipped = true,
+                        .download = tar_download,
                     };
                     count += 1;
                     if (handle.torrent) {
@@ -2263,7 +2275,7 @@ pub const CopyableText = struct {
                             .text = try aa.print("{s}/{s}/torrent", .{ base, identity }),
                             .label = " download torrent ",
                             .clipped = true,
-                            .download_link = try aa.print(ui.raw_link_prefix ++ "/{s}/torrent", .{identity}),
+                            .download = .{ .label = "torrent", .link = try aa.print(ui.raw_link_prefix ++ "/{s}/torrent", .{identity}) },
                         };
                         count += 1;
                     }
@@ -2274,7 +2286,7 @@ pub const CopyableText = struct {
                 choices[count] = .{
                     .text = url,
                     .copyable_text = try aa.print("{s}git clone {s}", .{ session.data.git_ssh_prefix, url }),
-                    .label = " clone ",
+                    .label = " clone with git ",
                 };
                 count += 1;
             },
@@ -2288,7 +2300,7 @@ pub const CopyableText = struct {
         if (self.choices.len > 1) {
             for (self.choices) |choice| width += choice.selector.len + 2;
         }
-        return width;
+        return width + self.download_width;
     }
 
     pub fn deinit(self: *CopyableText, allocator: std.mem.Allocator) void {
@@ -2318,9 +2330,12 @@ pub const CopyableText = struct {
             }
         }
         if (self.downloadButton()) |child| {
-            const link = self.choices[self.selected].download_link;
-            child.hidden = link == null;
-            if (link) |raw_link| child.widget.text_box.getFocus().kind = .{ .custom = raw_link };
+            const download = self.choices[self.selected].download;
+            child.hidden = download == null;
+            if (download) |value| {
+                child.widget.text_box.options.bottom_label.text = value.label;
+                child.widget.text_box.getFocus().kind = .{ .custom = value.link };
+            }
         }
         self.textInput().cursor = 0;
         self.textInput().scroll_offset = 0;
