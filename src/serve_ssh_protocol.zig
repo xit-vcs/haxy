@@ -29,11 +29,13 @@
 //!   compress:  none
 //!   user auth: publickey + ssh-ed25519, rsa-sha2-512, rsa-sha2-256,
 //!              ecdsa-sha2-nistp256, ecdsa-sha2-nistp384 (RFC 5656),
-//!              sk-ssh-ed25519, sk-ecdsa-sha2-nistp256 (openssh PROTOCOL.u2f)
+//!              sk-ssh-ed25519, sk-ecdsa-sha2-nistp256 (openssh PROTOCOL.u2f),
+//!              ssh-mldsa44-ed25519 (draft-ietf-sshm-composite-sigs)
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Ed25519 = std.crypto.sign.Ed25519;
+const MLDSA44 = std.crypto.sign.mldsa.MLDSA44;
 const X25519 = std.crypto.dh.X25519;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -1082,7 +1084,7 @@ const MLKem768 = std.crypto.kem.ml_kem.MLKem768;
 const hybrid_client_blob_len = MLKem768.PublicKey.encoded_length + X25519.public_length; // 1216
 const hybrid_server_blob_len = MLKem768.ciphertext_length + X25519.public_length; // 1120
 pub const our_host_key_algos = [_][]const u8{"ssh-ed25519"};
-pub const our_userauth_algos = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", sk_ed25519_algo, sk_ecdsa_algo };
+pub const our_userauth_algos = [_][]const u8{ "ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", sk_ed25519_algo, sk_ecdsa_algo, mldsa44_ed25519_algo };
 pub const our_ciphers = [_][]const u8{"chacha20-poly1305@openssh.com"};
 const our_macs = [_][]const u8{}; // none — implicit in the AEAD cipher
 const our_compression = [_][]const u8{"none"};
@@ -1800,7 +1802,7 @@ fn runAuth(conn: *Conn) !ClientKey {
         }
 
         // has signature — verify it
-        const signature_blob = try takeString(&req_reader, 1024);
+        const signature_blob = try takeString(&req_reader, 4096);
 
         const ok = verifyUserauthSignature(
             allocator,
@@ -1874,6 +1876,7 @@ fn verifyUserauthSignature(
     if (std.mem.eql(u8, algo, "ecdsa-sha2-nistp384")) return verifyEcdsa(ecdsa.EcdsaP384Sha384, "nistp384", pubkey_blob, signature_blob, signed.items);
     if (std.mem.eql(u8, algo, sk_ed25519_algo)) return verifySkEd25519(pubkey_blob, signature_blob, signed.items);
     if (std.mem.eql(u8, algo, sk_ecdsa_algo)) return verifySkEcdsa(pubkey_blob, signature_blob, signed.items);
+    if (std.mem.eql(u8, algo, mldsa44_ed25519_algo)) return verifyMldsa44Ed25519(pubkey_blob, signature_blob, signed.items);
     return false;
 }
 
@@ -1972,6 +1975,46 @@ fn verifyEd25519(pubkey_blob: []const u8, signature_blob: []const u8, signed: []
     const pk = Ed25519.PublicKey.fromBytes(pubkey_bytes) catch return false;
     const sig = Ed25519.Signature.fromBytes(sig_bytes);
     sig.verify(signed, pk) catch return false;
+    return true;
+}
+
+// post-quantum composite keys (draft-ietf-sshm-composite-sigs)
+const mldsa44_ed25519_algo = "ssh-mldsa44-ed25519";
+
+// both halves must verify
+fn verifyMldsa44Ed25519(pubkey_blob: []const u8, signature_blob: []const u8, signed: []const u8) !bool {
+    const pk_split = MLDSA44.PublicKey.encoded_length;
+    const pk_len = pk_split + Ed25519.PublicKey.encoded_length;
+    const sig_split = MLDSA44.Signature.encoded_length;
+    const sig_len = sig_split + Ed25519.Signature.encoded_length;
+
+    // parse pubkey_blob: string algo || string (mldsa_pk || ed25519_pk)
+    var pubkey_reader = std.Io.Reader.fixed(pubkey_blob);
+    if (!std.mem.eql(u8, try takeString(&pubkey_reader, 64), mldsa44_ed25519_algo)) return false;
+    const raw_pubkey = try takeString(&pubkey_reader, pk_len);
+    if (raw_pubkey.len != pk_len) return false;
+    // the fingerprint hashes the whole blob, so it must hold nothing else
+    if (pubkey_reader.bufferedLen() != 0) return false;
+
+    // parse signature_blob: string algo || string (mldsa_sig || ed25519_sig)
+    var sig_reader = std.Io.Reader.fixed(signature_blob);
+    if (!std.mem.eql(u8, try takeString(&sig_reader, 64), mldsa44_ed25519_algo)) return false;
+    const raw_sig = try takeString(&sig_reader, sig_len);
+    if (raw_sig.len != sig_len) return false;
+
+    // prefix || label || len(ctx) || SHA512(signed), with an empty ctx
+    const label = "COMPSIG-MLDSA44-Ed25519-SHA512";
+    var digest: [Sha512.digest_length]u8 = undefined;
+    Sha512.hash(signed, &digest, .{});
+    const message = ("CompositeAlgorithmSignatures2025" ++ label ++ "\x00").* ++ digest;
+
+    const ed_pk = Ed25519.PublicKey.fromBytes(raw_pubkey[pk_split..pk_len].*) catch return false;
+    const ed_sig = Ed25519.Signature.fromBytes(raw_sig[sig_split..sig_len].*);
+    ed_sig.verify(&message, ed_pk) catch return false;
+
+    const mldsa_pk = MLDSA44.PublicKey.fromBytes(raw_pubkey[0..pk_split].*) catch return false;
+    const mldsa_sig = MLDSA44.Signature.fromBytes(raw_sig[0..sig_split].*) catch return false;
+    mldsa_sig.verifyWithContext(&message, mldsa_pk, label) catch return false;
     return true;
 }
 
