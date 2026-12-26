@@ -22,6 +22,7 @@ fn commandHelp(command_kind: CommandKind) Help {
             ,
             .example =
             \\haxy serve --web-listen 127.0.0.1:8080 --ssh-listen 127.0.0.1:8022 --data-dir /srv/git
+            \\ipv6 addresses go in brackets. [::]:8080 listens on every address, usually including ipv4.
             \\use "none" for --ssh-listen to disable ssh. git clones over HTTP share the web UI's listener.
             \\--web-url and --ssh-url set the public urls shown to users, like https://example.com and ssh://example.com.
             \\--max-repo-size caps each repo's on-disk size, like 1G, rejecting pushes past it. no limit by default.

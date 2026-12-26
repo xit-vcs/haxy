@@ -165,10 +165,11 @@ fn handleGitRequest(
 // the fetching client: the peer, or behind a reverse proxy on this machine,
 // the last address it forwarded
 pub fn clientAddress(peer: std.Io.net.IpAddress, forwarded_for: ?[]const u8) ?std.Io.net.IpAddress {
-    const loopback = switch (peer) {
-        .ip4 => |ip4| ip4.bytes[0] == 127,
-        .ip6 => |ip6| std.mem.eql(u8, &ip6.bytes, &std.Io.net.Ip6Address.loopback(0).bytes),
-    };
+    // a listener on [::] gets ipv4 peers as ipv4-mapped addresses
+    const loopback = if (std.Io.net.Ip4Address.fromAny(peer)) |ip4|
+        ip4.bytes[0] == 127
+    else
+        std.mem.eql(u8, &peer.ip6.bytes, &std.Io.net.Ip6Address.loopback(0).bytes);
     if (!loopback) return peer;
     var addresses = std.mem.splitBackwardsScalar(u8, forwarded_for orelse return peer, ',');
     return std.Io.net.IpAddress.parse(std.mem.trim(u8, addresses.first(), " \t"), 0) catch null;

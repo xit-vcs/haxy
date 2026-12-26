@@ -62,24 +62,16 @@ const sketch = struct {
     }
 };
 
-const ipv4_mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-
 // a client address's hash in the sketch of the repo or owner `id`. ipv6
 // counts by its /48, and an ipv4-mapped address as its ipv4 address.
 fn addressHash(address: std.Io.net.IpAddress, id: *const [evt.event_id_size]u8) u64 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    switch (address) {
-        .ip4 => |ip4| {
-            hasher.update(&.{4});
-            hasher.update(&ip4.bytes);
-        },
-        .ip6 => |ip6| if (std.mem.eql(u8, ip6.bytes[0..ipv4_mapped_prefix.len], &ipv4_mapped_prefix)) {
-            hasher.update(&.{4});
-            hasher.update(ip6.bytes[ipv4_mapped_prefix.len..]);
-        } else {
-            hasher.update(&.{6});
-            hasher.update(ip6.bytes[0..6]);
-        },
+    if (std.Io.net.Ip4Address.fromAny(address)) |ip4| {
+        hasher.update(&.{4});
+        hasher.update(&ip4.bytes);
+    } else {
+        hasher.update(&.{6});
+        hasher.update(address.ip6.bytes[0..6]);
     }
     hasher.update(id);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;

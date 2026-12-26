@@ -20,7 +20,7 @@ The serve subcommand
 
 * `--temp-dir` is where haxy puts the scratch files it makes while serving clones, fetches, pushes and merges. By default they go in each repo's own directory inside the data dir, which is fine unless the data dir is on a network volume; then point this at a local disk, like `/var/tmp/haxy`. Avoid a directory that lives in RAM, like `/tmp` on many distros, because a scratch file can be as big as the clone being served. It's created on the first run, and the files are deleted when each request is done.
 
-* The listen addresses are IPv4 only for now.
+* The listen addresses can be IPv4 or IPv6. Put an IPv6 address in brackets, like `[::1]:8080`. On Linux, `[::]` normally accepts IPv4 connections too, so it covers both.
 
 The reverse proxy
 

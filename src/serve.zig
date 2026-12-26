@@ -104,26 +104,8 @@ pub fn gc(
     }
 }
 
-const ListenAddress = struct {
-    host: []const u8,
-    port: u16,
-};
-
-const BoundListener = struct {
-    address: ListenAddress,
-    server: std.Io.net.Server,
-
-    fn deinit(self: *BoundListener, io: std.Io) void {
-        self.server.deinit(io);
-    }
-
-    fn port(self: *const BoundListener) u16 {
-        return self.server.socket.address.getPort();
-    }
-};
-
 const SshService = struct {
-    listener: BoundListener,
+    listener: std.Io.net.Server,
     host_key: serve_ssh_protocol.HostKey,
     session_handler: serve_ssh.SessionHandler,
     watchdog: serve_ssh.Watchdog = .{},
@@ -185,8 +167,7 @@ pub fn run(
 
     // create web listener
 
-    const web_listen_address = try parseListenAddress(options.web_listen);
-    var web_server = try listen(io, web_listen_address, port_policy);
+    var web_server = try listen(io, try parseListenAddress(options.web_listen), port_policy);
     defer web_server.deinit(io);
 
     const web_url = options.web_url orelse try allocator.print("http://localhost:{d}", .{web_server.socket.address.getPort()});
@@ -197,11 +178,10 @@ pub fn run(
     var ssh_url_owned: ?[]const u8 = null;
     defer if (ssh_url_owned) |url| allocator.free(url);
     var ssh_maybe: ?SshService = if (options.ssh_listen) |value| blk: {
-        const address = try parseListenAddress(value);
-        var listener = BoundListener{ .address = address, .server = try listen(io, address, port_policy) };
+        var listener = try listen(io, try parseListenAddress(value), port_policy);
         errdefer listener.deinit(io);
         const ssh_url = options.ssh_url orelse url_blk: {
-            const url = try allocator.print("ssh://localhost:{d}", .{listener.port()});
+            const url = try allocator.print("ssh://localhost:{d}", .{listener.socket.address.getPort()});
             ssh_url_owned = url;
             break :url_blk url;
         };
@@ -232,12 +212,12 @@ pub fn run(
     const ssh_url: ?[]const u8 = if (ssh_maybe) |*ssh| ssh.session_handler.ssh_url else null;
 
     if (ssh_maybe) |*ssh| {
-        try err.print("serving SSH on {s}:{d}, host key ED25519 {s}\n", .{ ssh.listener.address.host, ssh.listener.port(), try ssh.host_key.fingerprint(allocator) });
+        try err.print("serving SSH on {f}, host key ED25519 {s}\n", .{ ssh.listener.socket.address, try ssh.host_key.fingerprint(allocator) });
         try err.flush();
-        serve_ssh.runListener(io, allocator, &ssh.host_key, &ssh.session_handler, &ssh.watchdog, &ssh.listener.server, &tasks, err);
+        serve_ssh.runListener(io, allocator, &ssh.host_key, &ssh.session_handler, &ssh.watchdog, &ssh.listener, &tasks, err);
     }
 
-    try err.print("serving web UI and git over HTTP on http://{s}:{d}/, users dir {s}\n", .{ web_listen_address.host, web_server.socket.address.getPort(), users_path });
+    try err.print("serving web UI and git over HTTP on http://{f}/, users dir {s}\n", .{ web_server.socket.address, users_path });
     try err.flush();
 
     runWebListener(io, allocator, &web_server, &tasks, .{ .server = .{
@@ -271,8 +251,7 @@ pub fn runLocal(
 ) !void {
     // always fall back, so another instance viewing a second repo just binds
     // its own port
-    const web_listen_address = try parseListenAddress((Options{}).web_listen);
-    var web_server = try listen(io, web_listen_address, .fallback);
+    var web_server = try listen(io, try parseListenAddress((Options{}).web_listen), .fallback);
     defer web_server.deinit(io);
 
     var tasks: std.Io.Group = .init;
@@ -329,15 +308,15 @@ const PortPolicy = enum {
     fallback,
 };
 
-fn listen(io: std.Io, listen_address: ListenAddress, policy: PortPolicy) !std.Io.net.Server {
-    const address = try std.Io.net.IpAddress.parseIp4(listen_address.host, listen_address.port);
+fn listen(io: std.Io, address: std.Io.net.IpAddress, policy: PortPolicy) !std.Io.net.Server {
     return switch (policy) {
         // so a restart can bind past the old process's connections in TIME_WAIT.
         // not for fallback, where it would let a second instance share the port.
         .exact => try address.listen(io, .{ .reuse_address = true }),
         .fallback => address.listen(io, .{}) catch |listen_err| switch (listen_err) {
             error.AddressInUse => blk: {
-                const any_port = try std.Io.net.IpAddress.parseIp4(listen_address.host, 0);
+                var any_port = address;
+                any_port.setPort(0);
                 break :blk try any_port.listen(io, .{});
             },
             else => |e| return e,
@@ -345,9 +324,9 @@ fn listen(io: std.Io, listen_address: ListenAddress, policy: PortPolicy) !std.Io
     };
 }
 
-fn parseListenAddress(value: []const u8) !ListenAddress {
-    const colon = std.mem.lastIndexOfScalar(u8, value, ':') orelse return error.InvalidListenAddress;
-    if (colon == 0 or colon + 1 >= value.len) return error.InvalidListenAddress;
-    const port = try std.fmt.parseInt(u16, value[colon + 1 ..], 10);
-    return .{ .host = value[0..colon], .port = port };
+// an ipv6 address is bracketed
+fn parseListenAddress(value: []const u8) !std.Io.net.IpAddress {
+    // parseLiteral takes a missing port as 0
+    if (std.mem.indexOfScalar(u8, value, ':') == null or std.mem.endsWith(u8, value, "]")) return error.InvalidListenAddress;
+    return std.Io.net.IpAddress.parseLiteral(value) catch error.InvalidListenAddress;
 }
