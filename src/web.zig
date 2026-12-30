@@ -175,25 +175,14 @@ pub fn handleConnection(
         defer if (owned_target) |target| allocator.free(target);
         const target = owned_target orelse request.head.target;
         const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
-        // only anonymous visitors to the server use the pinned lane, since crawlers have no session
-        const pinned = std.mem.indexOf(u8, path, "/object:") != null and switch (host) {
-            .server => |server| blk: {
-                const token = getCookieValue(&request, cookie_name) orelse break :blk true;
-                var user_id: [evt.event_id_size]u8 = undefined;
-                break :blk !server.session_store.lookup(token, &user_id);
-            },
-            .local => false,
-        };
         const lane_maybe: ?*std.Io.Semaphore = if (findEmbed(path) != null)
             // embeds are served from memory, so they skip the line
             null
         else if (isDownload(path))
             &downloads_building
-        else if (pinned)
-            &pinned_building
         else
             &pages_building;
-        // only the pages lane is waited for. the others refuse at once when full, freeing the connection
+        // only the pages lane is waited for. downloads are refused at once when full, freeing the connection
         if (lane_maybe) |lane| lane.waitTimeout(io, .{ .duration = .{ .raw = if (lane == &pages_building) page_wait else .zero, .clock = .awake } }) catch |wait_err| switch (wait_err) {
             // its client may give up before a longer wait ends, wasting the work
             error.Timeout => {
@@ -216,10 +205,8 @@ pub fn handleConnection(
     }
 }
 
-// requests handled at once. more would only share the cores, making each slower.
-// pages pinned to a commit get their own small lane, since crawlers flood them
-var pages_building: std.Io.Semaphore = .{ .permits = 6 };
-var pinned_building: std.Io.Semaphore = .{ .permits = 4 };
+// requests handled at once. more would only share the cores, making each slower
+var pages_building: std.Io.Semaphore = .{ .permits = 8 };
 // a download holds its place for as long as its client takes, but mostly waits
 // on the network, so many run at once
 var downloads_building: std.Io.Semaphore = .{ .permits = 64 };
